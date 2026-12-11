@@ -2,6 +2,8 @@
 
 #include <stdbool.h>
 
+#include "term.h"
+
 /* Build the full UI. When first-boot provisioning is required (tailnet
  * enabled and name/password/pairing missing from NVS), the fullscreen setup
  * wizard opens on top; ui_prov_active() then reports true and the SSH
@@ -27,3 +29,9 @@ void ui_show_sshkey(void);
 /* Open the host dropdown over pane 0 as a centered overlay. No-op if a
  * dropdown is already open. Caller must hold the LVGL lock. */
 void ui_show_host_dropdown(void);
+
+/* UI sim only: split-view demo with two tabs (no SSH); returns the tab
+ * count and prints the pane grid size. Content for each tab goes through
+ * ui_sim_tab_term(idx) + term_feed(). */
+int ui_sim_split_demo(const char *s0, const char *s1);
+term_t *ui_sim_tab_term(int idx);

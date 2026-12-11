@@ -452,6 +452,53 @@ static void split_toggle_cb(lv_event_t *e)
     update_active_pane();
 }
 
+/* ---- UI sim hook ---- */
+
+/* Split-view demo for the headless render harness: two tabs (one per pane),
+ * no SSH — content goes in via ui_sim_tab_term(). Prints the pane grid size.
+ * Not reachable on-device. */
+int ui_sim_split_demo(const char *s0, const char *s1)
+{
+    if (!s0 || !s1) {
+        return -1;
+    }
+    split_mode = true;
+    lv_obj_clear_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
+    int hn = sshm_host_count();
+    for (int q = 0; q < 2; q++) {
+        int i = n_tabs;
+        if (i >= MAX_TABS) {
+            break;
+        }
+        tabs[i].host = (q == 1 && hn > 1) ? 1 : 0;
+        tabs[i].tid = next_tid++;
+        tabs[i].pane = q;
+        tabs[i].term = NULL;
+        snprintf(tabs[i].sess, sizeof(tabs[i].sess), "%s", q ? s1 : s0);
+        int cols, rows;
+        term_grid(q, &cols, &rows);
+        tabs[i].term = term_create(termbox[q], cols, rows, term_font(q));
+        n_tabs++;
+    }
+    active_tab[0] = 0;
+    active_tab[1] = (n_tabs > 1) ? 1 : -1;
+    cur_pane = 0;
+    rebuild_bar(0);
+    rebuild_bar(1);
+    show_term(0);
+    show_term(1);
+    update_active_pane();
+    int c, r;
+    term_grid(0, &c, &r);
+    fprintf(stderr, "sim split demo: %d tabs, grid %dx%d\n", n_tabs, c, r);
+    return n_tabs;
+}
+
+term_t *ui_sim_tab_term(int idx)
+{
+    return (idx >= 0 && idx < n_tabs) ? tabs[idx].term : NULL;
+}
+
 static void move_tab(int dir)
 {
     int p = cur_pane;

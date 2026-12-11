@@ -20,6 +20,10 @@
  *   --png dd.ppm ... --dd                     host dropdown (hint if no peers)
  *   --png ddh.ppm ... --hosts a,b,c --dd      host dropdown with fake peers
  *   --png key.ppm ... --sshkey                SSH public-key panel
+ *
+ * Split-view hero render (two demo tabs, no SSH; content fed from capture
+ * files — see ui_sim_split_demo in ui.c):
+ *   --png hero.ppm --hosts a,b --split s0,s1 --feed0 fastfetch.bin --feed1 btop.bin
  */
 #include <getopt.h>
 #include <stdbool.h>
@@ -38,6 +42,7 @@
 #include "prov.h"
 #include "sshmgr.h"
 #include "stub.h"
+#include "term.h"
 #include "ui.h"
 
 #define SCREEN_W 1024
@@ -89,6 +94,43 @@ static uint32_t sim_tick_cb(void)
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
+/* Feed a capture file into demo tab `idx` (split-view hero renders). */
+static void feed_file(const char *path, int idx)
+{
+    if (!path) {
+        return;
+    }
+    term_t *t = ui_sim_tab_term(idx);
+    if (!t) {
+        fprintf(stderr, "feed: no tab %d\n", idx);
+        return;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "feed: cannot open %s\n", path);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0) {
+        fclose(f);
+        return;
+    }
+    uint8_t *buf = malloc((size_t)n);
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        return;
+    }
+    fclose(f);
+    if (lvgl_display_lock(100)) {
+        term_feed(t, buf, (int)n);
+        lvgl_display_unlock();
+    }
+    free(buf);
+}
+
 int main(int argc, char **argv)
 {
     const char *png = NULL;
@@ -96,6 +138,8 @@ int main(int argc, char **argv)
     const char *type_arg = NULL;
     const char *unlock_mode = NULL;
     const char *hosts_arg = NULL;
+    const char *split_arg = NULL;
+    const char *feed0 = NULL, *feed1 = NULL;
     bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
     bool show_dd = false;
     int seconds = 6;
@@ -112,10 +156,13 @@ int main(int argc, char **argv)
         {"no-pair", no_argument,       0, 'n'},
         {"sshkey",  no_argument,       0, 'k'},
         {"dd",      no_argument,       0, 'D'},
+        {"split",   required_argument, 0, 's'},
+        {"feed0",   required_argument, 0, 'f'},
+        {"feed1",   required_argument, 0, 'g'},
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:D", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:f:g:", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -129,6 +176,9 @@ int main(int argc, char **argv)
         case 'n': no_pair = true; break;
         case 'k': sshkey = true; break;
         case 'D': show_dd = true; break;
+        case 's': split_arg = optarg; break;
+        case 'f': feed0 = optarg; break;
+        case 'g': feed1 = optarg; break;
         }
     }
 
@@ -195,6 +245,7 @@ int main(int argc, char **argv)
     int64_t t0 = esp_timer_get_time();
     bool type_sent = false, wifi_set = false, unlock_sent = false, sshkey_sent = false;
     bool dd_sent = false;
+    bool split_sent = false, feed_sent = false;
     for (;;) {
         double el = (double)(esp_timer_get_time() - t0) / 1e6;
         if (type_arg && !type_sent && el > 0.4) {
@@ -244,6 +295,30 @@ int main(int argc, char **argv)
                 ui_show_host_dropdown();
                 lvgl_display_unlock();
             }
+        }
+        if (split_arg && !split_sent && el > 0.8) {
+            /* Split-view demo: two tabs, no SSH; content fed below. */
+            split_sent = true;
+            char s0[32] = "main", s1[32] = "main";
+            const char *comma = strchr(split_arg, ',');
+            if (comma) {
+                size_t n = (size_t)(comma - split_arg);
+                if (n > 0 && n < sizeof s0) {
+                    snprintf(s0, sizeof s0, "%.*s", (int)n, split_arg);
+                }
+                snprintf(s1, sizeof s1, "%s", comma + 1);
+            } else {
+                snprintf(s0, sizeof s0, "%s", split_arg);
+            }
+            if (lvgl_display_lock(100)) {
+                ui_sim_split_demo(s0, s1);
+                lvgl_display_unlock();
+            }
+        }
+        if ((feed0 || feed1) && !feed_sent && el > 1.2) {
+            feed_sent = true;
+            feed_file(feed0, 0);
+            feed_file(feed1, 1);
         }
         if (wifi && !wifi_set && el > 1.5) {
             wifi_set = true;

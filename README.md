@@ -1,6 +1,6 @@
 # S31 Cyberdeck
 
-![S31 cyberdeck UI — split tmux view](shots_final/8_split_both.png)
+![S31 cyberdeck UI — split view: fastfetch left, btop right](shots_final/hero.png)
 
 ESP32-S31 (Guition **JC1060F570C**, 7") **thin-client cyberdeck**: display + DIY keyboard in, SSH out to my Linux machines. Compute stays remote — the board does only IO: instant-on, battery-powered, reachable through a tailnet.
 
