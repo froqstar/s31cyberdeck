@@ -665,6 +665,13 @@ const ssh_host_t *sshm_host_get(int idx)
 
 void sshm_init(void)
 {
+    /* libssh needs explicit init on this port: the component build disables
+     * the auto-init constructor (port/config.h), so nothing else initializes
+     * it. Refcounted/idempotent — sshkey_load() may call it too. */
+    if (ssh_init() != SSH_OK) {
+        ESP_LOGE(TAG, "ssh_init failed");
+    }
+
     s_evq = psram_queue(EV_QUEUE_LEN, sizeof(sshm_ev_t), &s_ev_store);
     if (s_evq == NULL) {
         ESP_LOGW(TAG, "event queue PSRAM alloc failed; using internal heap");

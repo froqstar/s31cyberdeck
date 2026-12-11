@@ -26,6 +26,14 @@ esp_err_t sshkey_load(void)
         return ESP_OK;
     }
 
+    /* libssh explicit init (no auto-init constructor on the device build);
+     * refcounted — sshm_init() may have called it already. Without it the
+     * randomness source fails and keygen cannot run. */
+    if (ssh_init() != SSH_OK) {
+        ESP_LOGE(TAG, "ssh_init failed");
+        return ESP_FAIL;
+    }
+
     nvs_handle_t h;
     esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
     if (err != ESP_OK) {
