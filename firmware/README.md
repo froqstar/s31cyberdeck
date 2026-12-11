@@ -104,7 +104,7 @@ After regenerating a font, keep `.bitmap_format = 1` and compression enabled.
 - Keyboard UART RX GPIO unresolved (schematic: `TX1_1` nets exist, no identified
   header) — set `CYBERDECK_KBD_UART_RX_GPIO` once known; firmware no-ops without it.
 - `BAT_ADC` GPIO + divider unknown — voltage label disabled until configured.
-- Runtime verification (WiFi on the S31 hosted radio, SSH session, tailnet
+- Runtime verification (WiFi on the on-chip radio, SSH session, tailnet
   session via MicroLink) is hardware-blocked; all spikes so far are
   build-level (see `../README.md`). On-target specifics still open: NVS key
   round-trip across reboot, in-memory pubkey-auth sequence against a real

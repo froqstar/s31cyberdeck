@@ -18,7 +18,7 @@ ESP32-S31 (Guition **JC1060F570C**, 7") **thin-client cyberdeck**: display + DIY
 
 - ✅ Firmware builds green for `esp32s31` / IDF 6.1.1 (`cyberdeck.bin` ~2.2 MB, 74% of the 8 MB app partition free).
 - ✅ Native Linux sim of the same firmware: headless UI sim renders every screen; the SSH path self-tests end-to-end against a local sshd using the exact in-memory pubkey-auth sequence — **PASS**.
-- ⚠ On-target runtime (tailnet peer discovery, first-connect latency, NVS key round-trip, WiFi/Ethernet on the hosted radio) is **hardware-blocked** — no board attached yet.
+- ⚠ On-target runtime (tailnet peer discovery, first-connect latency, NVS key round-trip, WiFi/Ethernet runtime) is **hardware-blocked** — no board attached yet.
 
 ## Hardware
 

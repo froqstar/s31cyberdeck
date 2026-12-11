@@ -9,7 +9,7 @@
 - **SoC** ESP32-S31NRV16 — 2× RV32 @ 320 MHz, 512 KB SRAM + 32 KB LP SRAM. **Module** ESP32-S31-WROOM-3-N16R16V: 16 MB flash + 16 MB octal PSRAM.
 - **Display**: 7.0" IPS 1024×600, 16-bit RGB565 (JD9165 / "generic RGB", timing-only, no init). PCLK **34 MHz**; H 24/160/136, V 1/23/11. Control PCLK 40 / DE 43 / HS 44 / VS 45; data 0,1,4–7,35–39,46,48–51. Backlight **GPIO52** (LEDc).
 - **Touch**: GT911, I2C0 @ `0x5d` (no INT → polled). *Deck is keyboard-only; touch unused.*
-- **Network**: WiFi 6 + BLE (ESP-Hosted RCP on hart 0); **native Ethernet EMAC + IP101GR RMII (10/100) + RJ45**.
+- **Network**: WiFi 6 + BLE (on-chip radio — the ESP32-S31 integrates the 2.4 GHz Wi-Fi 6 radio/MAC + BT 5.4; the bare-metal firmware drives it via the standard `esp_wifi` API. ESP-Hosted/RCP is only relevant for the Linux fallback path); **native Ethernet EMAC + IP101GR RMII (10/100) + RJ45**.
 - **Storage**: microSD (SDMMC 4-bit, GPIO20–25).
 - **USB**: 1× FS Type-C (USB Serial/JTAG, GPIO33/34) + 1× HS OTG Type-C (USB2 host).
 - **Misc** (schematic-verified 2026-12-09): ES8389 audio + mics + NS4150 → speaker connector CN1 (4-pin); RS485 (MAX485 + J5); `BAT_ADC` + battery connector CN4 (2-pin, BAT+/BAT−); **CN2** = external power + UART0 header (MX1.25 4-pin: VIN→AO3401→USB5V_IN, UART0_TXD/RXD, GND); CN3 = I2C header (4-pin, ES_I2C_SDA/SCL); J4 = protected external header (USB5V_IN + Ao/Bo nets, SMAJ6.5CA TVS + 0.1 A PTCs — function unresolved); BOOT/RESET; RX8025T RTC + coin cell. **No 2×6 H1 GPIO header on the schematic** (earlier claim wrong; CNX lists 2× 4-pin UART — only CN2 found, second one unresolved).
