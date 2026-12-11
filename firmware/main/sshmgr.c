@@ -1,0 +1,759 @@
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+#include <libssh/libssh.h>
+
+#include "sshmgr.h"
+#include "sshkey.h"
+
+/* libssh core export without a public header (channels.h is not installed);
+ * ABI: (session, name, ssh_buffer reply, int want_reply) */
+extern int ssh_global_request(ssh_session session, const char *request,
+                              ssh_buffer buffer, int reply);
+
+static const char *TAG = "sshmgr";
+
+#define MAX_HOSTS SSHM_MAX_HOSTS
+#define MAX_CHANS 12
+#define CMD_QUEUE_LEN 8
+#define EV_QUEUE_LEN 16
+#define TASK_STACK 12288
+#define KEEPALIVE_US (30 * 1000000LL)
+#define RECONNECT_MIN_MS 1000
+#define RECONNECT_MAX_MS 30000
+#define RETRY_DELAY_MS 2000 /* backoff before the one retry on a cold connect */
+
+typedef struct {
+    int host;
+    int tab;
+    ssh_channel ch;
+    bool alive;  /* ch != NULL */
+    bool wanted; /* UI wants this tab; survives a session loss for re-attach */
+    char sess[SSHM_SESS_LEN];
+    int cols, rows;
+} chan_t;
+
+typedef struct {
+    int host;
+    ssh_session ses;
+    bool connected;
+    int refcount; /* number of wanted channels (informational) */
+    chan_t chans[MAX_CHANS];
+    QueueHandle_t cmdq;
+    TaskHandle_t task;
+    int64_t last_activity;
+    /* non-blocking `tmux ls` listing state */
+    ssh_channel list_ch;
+    bool listing;
+    char *list_acc;
+    int list_acc_len;
+} host_t;
+
+static host_t s_hosts[MAX_HOSTS];
+static QueueHandle_t s_evq;
+static void *s_ev_store;
+static void *s_cmd_store[MAX_HOSTS];
+
+/* Runtime host list, filled from the tailnet peer table by sshm_set_hosts()
+ * (see ml.c). Empty until MicroLink reports online peers. */
+static ssh_host_t s_host_list[MAX_HOSTS];
+static int s_host_n;
+
+typedef struct {
+    enum { CMD_LIST, CMD_OPEN, CMD_CLOSE, CMD_INPUT, CMD_RESIZE } op;
+    int tab;
+    char session[SSHM_SESS_LEN];
+    int cols, rows;
+    uint8_t data[SSHM_DATA_MAX];
+    int data_len;
+} cmd_t;
+
+static void post_ev(const sshm_ev_t *ev)
+{
+    if (s_evq == NULL) {
+        return;
+    }
+    if (xQueueSend(s_evq, ev, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "event queue full (type %d)", (int)ev->type);
+    }
+}
+
+static host_t *host_by_idx(int idx)
+{
+    if (idx < 0 || idx >= MAX_HOSTS) {
+        return NULL;
+    }
+    return &s_hosts[idx];
+}
+
+/* Queue backed by PSRAM-preferred storage (falls back to internal heap).
+ * Layout mirrors IDF's own esp_wifi adapter: one buffer holding the
+ * StaticQueue_t followed by the item storage. */
+static QueueHandle_t psram_queue(uint32_t len, uint32_t item_size, void **store_out)
+{
+    size_t total = sizeof(StaticQueue_t) + (size_t)len * item_size;
+    uint8_t *store = heap_caps_malloc_prefer(total, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+    if (store == NULL) {
+        return NULL;
+    }
+    *store_out = store;
+    return xQueueCreateStatic(len, item_size, store + sizeof(StaticQueue_t),
+                              (StaticQueue_t *)store);
+}
+
+/* ---------- connection ---------- */
+
+static int host_connect(host_t *h)
+{
+    const ssh_host_t *hc = sshm_host_get(h->host);
+    if (hc == NULL) {
+        return -1;
+    }
+    ssh_key pk = sshkey_privkey();
+    if (pk == NULL) {
+        ESP_LOGE(TAG, "h%d: no device key loaded", h->host);
+        return -3;
+    }
+    int port = hc->port;
+    int verbosity = SSH_LOG_WARN;
+    /* Host-key verification OFF: tailnet membership is the safety net (a peer
+     * must be on our tailnet to be listed), and there is no known_hosts store
+     * (no filesystem partition). */
+    int strict = 0;
+    int timeout = 10;
+    int on = 1;
+
+    /* A cold tailnet peer can race the on-demand WireGuard handshake, so the
+     * first TCP connect may fail while the tunnel is still coming up: wait
+     * briefly and retry once before giving up (plan B5). */
+    for (int attempt = 0;; attempt++) {
+        h->ses = ssh_new();
+        if (h->ses == NULL) {
+            return -1;
+        }
+        ssh_options_set(h->ses, SSH_OPTIONS_HOST, hc->addr);
+        ssh_options_set(h->ses, SSH_OPTIONS_PORT, &port);
+        ssh_options_set(h->ses, SSH_OPTIONS_USER, hc->user);
+        ssh_options_set(h->ses, SSH_OPTIONS_TIMEOUT, &timeout);
+        ssh_options_set(h->ses, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
+        ssh_options_set(h->ses, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
+        ssh_options_set(h->ses, SSH_OPTIONS_PUBKEY_AUTH, &on);
+
+        int rc = ssh_connect(h->ses);
+        if (rc == SSH_OK) {
+            break;
+        }
+        ESP_LOGW(TAG, "h%d connect %s failed (attempt %d): %s", h->host,
+                 hc->addr, attempt + 1, ssh_get_error(h->ses));
+        ssh_free(h->ses);
+        h->ses = NULL;
+        if (attempt >= 1) {
+            return -2;
+        }
+        vTaskDelay(pdMS_TO_TICKS(RETRY_DELAY_MS));
+    }
+
+    int auth = ssh_userauth_publickey(h->ses, hc->user, pk);
+    if (auth != SSH_AUTH_SUCCESS) {
+        ESP_LOGW(TAG, "h%d auth failed (status %d): %s", h->host, auth,
+                 ssh_get_error(h->ses));
+        ssh_disconnect(h->ses);
+        ssh_free(h->ses);
+        h->ses = NULL;
+        return -3;
+    }
+
+    h->connected = true;
+    h->last_activity = esp_timer_get_time();
+    ESP_LOGI(TAG, "h%d connected to %s", h->host, hc->addr);
+    return 0;
+}
+
+static void host_free_session(host_t *h)
+{
+    if (h->ses) {
+        ssh_disconnect(h->ses);
+        ssh_free(h->ses);
+        h->ses = NULL;
+    }
+    h->connected = false;
+}
+
+/* ---------- channel bookkeeping ---------- */
+
+static void recount_refcount(host_t *h)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_CHANS; i++) {
+        if (h->chans[i].wanted) {
+            n++;
+        }
+    }
+    h->refcount = n;
+}
+
+static bool session_name_ok(const char *s)
+{
+    if (!s || !*s || strlen(s) >= SSHM_SESS_LEN) {
+        return false;
+    }
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int chan_open_tmux(host_t *h, int tab, const char *session, int cols,
+                          int rows, ssh_channel *out)
+{
+    ssh_channel ch = ssh_channel_new(h->ses);
+    if (ch == NULL) {
+        return -1;
+    }
+    if (ssh_channel_open_session(ch) != SSH_OK) {
+        ssh_channel_free(ch);
+        return -1;
+    }
+    if (ssh_channel_request_pty_size(ch, "xterm-256color", cols, rows) != SSH_OK) {
+        ssh_channel_send_eof(ch);
+        ssh_channel_free(ch);
+        return -1;
+    }
+    char cmd[80];
+    snprintf(cmd, sizeof(cmd), "tmux new -A -s %s", session);
+    if (ssh_channel_request_exec(ch, cmd) != SSH_OK) {
+        ESP_LOGW(TAG, "h%d exec '%s' failed: %s", h->host, cmd,
+                 ssh_get_error(h->ses));
+        ssh_channel_send_eof(ch);
+        ssh_channel_free(ch);
+        return -1;
+    }
+    *out = ch;
+    return 0;
+}
+
+/* Live channel for a tab (input/resize target). */
+static chan_t *chan_find_live(host_t *h, int tab)
+{
+    for (int i = 0; i < MAX_CHANS; i++) {
+        if (h->chans[i].alive && h->chans[i].tab == tab) {
+            return &h->chans[i];
+        }
+    }
+    return NULL;
+}
+
+/* Any channel slot owned by a tab (open/close target), live or wanted-only. */
+static chan_t *chan_find_any(host_t *h, int tab)
+{
+    for (int i = 0; i < MAX_CHANS; i++) {
+        if ((h->chans[i].alive || h->chans[i].wanted) && h->chans[i].tab == tab) {
+            return &h->chans[i];
+        }
+    }
+    return NULL;
+}
+
+static chan_t *chan_free_slot(host_t *h)
+{
+    for (int i = 0; i < MAX_CHANS; i++) {
+        if (!h->chans[i].alive && !h->chans[i].wanted) {
+            return &h->chans[i];
+        }
+    }
+    return NULL;
+}
+
+static void chan_release(host_t *h, chan_t *c)
+{
+    if (c->ch) {
+        ssh_channel_send_eof(c->ch);
+        ssh_channel_free(c->ch);
+        c->ch = NULL;
+    }
+    c->alive = false;
+}
+
+/* ---------- non-blocking `tmux ls` ---------- */
+
+static void listing_finalize(host_t *h, bool ok)
+{
+    sshm_ev_t ev = {0};
+    ev.host = h->host;
+    ev.tab = -1;
+    if (!ok) {
+        ev.type = SSHM_FAILED;
+        ev.err = -5;
+    } else {
+        ev.type = SSHM_SESSIONS;
+        if (h->list_acc && h->list_acc_len > 0) {
+            h->list_acc[h->list_acc_len] = '\0';
+            char *line = h->list_acc;
+            while (*line && ev.n_sessions < SSHM_SESS_MAX) {
+                char *nl = strchr(line, '\n');
+                if (nl) {
+                    *nl = '\0';
+                }
+                int len = strlen(line);
+                if (len > 0 && line[len - 1] == '\r') {
+                    line[len - 1] = '\0';
+                    len--;
+                }
+                if (len > 0 && len < SSHM_SESS_LEN) {
+                    memcpy(ev.sessions[ev.n_sessions], line, len);
+                    ev.sessions[ev.n_sessions][len] = '\0';
+                    ev.n_sessions++;
+                }
+                if (!nl) {
+                    break;
+                }
+                line = nl + 1;
+            }
+        }
+    }
+    if (h->list_ch) {
+        ssh_channel_send_eof(h->list_ch);
+        ssh_channel_free(h->list_ch);
+        h->list_ch = NULL;
+    }
+    h->listing = false;
+    h->list_acc_len = 0;
+    post_ev(&ev);
+}
+
+/* Drain a few bytes of the pending `tmux ls` per call; never blocks the task. */
+static void service_listing(host_t *h)
+{
+    if (!h->listing || !h->list_ch || !h->list_acc) {
+        return;
+    }
+    int cap = SSHM_DATA_MAX;
+    if (h->list_acc_len >= cap) {
+        listing_finalize(h, true); /* truncated; parse what we have */
+        return;
+    }
+    int n = ssh_channel_read_timeout(h->list_ch, h->list_acc + h->list_acc_len,
+                                     cap - h->list_acc_len, 0, 10);
+    if (n > 0) {
+        h->list_acc_len += n;
+        return; /* keep reading on the next poll */
+    }
+    if (ssh_channel_is_eof(h->list_ch) || ssh_channel_is_closed(h->list_ch)) {
+        listing_finalize(h, true); /* tmux ls finished; parse what we have */
+        return;
+    }
+    if (n == SSH_ERROR) {
+        listing_finalize(h, false); /* real error */
+        return;
+    }
+    /* n == 0 (timeout) or SSH_AGAIN (no data yet), channel alive: wait. */
+    return;
+}
+
+/* ---------- command handling ---------- */
+
+static void handle_cmd(host_t *h, cmd_t *cmd)
+{
+    h->last_activity = esp_timer_get_time();
+    sshm_ev_t ev = {0};
+    ev.host = h->host;
+    ev.tab = cmd->tab;
+
+    switch (cmd->op) {
+    case CMD_LIST: {
+        if (h->listing) {
+            return; /* a listing is already in flight; ignore the duplicate */
+        }
+        if (!h->list_acc) {
+            ev.type = SSHM_FAILED;
+            ev.err = -4;
+            post_ev(&ev);
+            return;
+        }
+        ssh_channel ch = ssh_channel_new(h->ses);
+        if (ch == NULL || ssh_channel_open_session(ch) != SSH_OK) {
+            if (ch) {
+                ssh_channel_free(ch);
+            }
+            ev.type = SSHM_FAILED;
+            ev.err = -4;
+            post_ev(&ev);
+            return;
+        }
+        if (ssh_channel_request_exec(ch, "tmux ls -F '#{session_name}'") != SSH_OK) {
+            ssh_channel_send_eof(ch);
+            ssh_channel_free(ch);
+            ev.type = SSHM_FAILED;
+            ev.err = -5;
+            post_ev(&ev);
+            return;
+        }
+        /* Do not read here: results arrive incrementally via service_listing. */
+        h->list_ch = ch;
+        h->listing = true;
+        h->list_acc_len = 0;
+        return;
+    }
+    case CMD_OPEN: {
+        if (!session_name_ok(cmd->session)) {
+            ev.type = SSHM_FAILED;
+            ev.err = -6;
+            post_ev(&ev);
+            return;
+        }
+        chan_t *slot = chan_find_any(h, cmd->tab);
+        if (slot == NULL) {
+            slot = chan_free_slot(h);
+        }
+        if (slot == NULL) {
+            ev.type = SSHM_FAILED;
+            ev.err = -7;
+            post_ev(&ev);
+            return;
+        }
+        slot->wanted = true;
+        slot->tab = cmd->tab;
+        memcpy(slot->sess, cmd->session, strlen(cmd->session) + 1);
+        slot->cols = cmd->cols;
+        slot->rows = cmd->rows;
+        ssh_channel ch = NULL;
+        if (chan_open_tmux(h, cmd->tab, cmd->session, cmd->cols, cmd->rows, &ch) != 0) {
+            slot->wanted = false;
+            recount_refcount(h);
+            ev.type = SSHM_FAILED;
+            ev.err = -8;
+            post_ev(&ev);
+            return;
+        }
+        slot->ch = ch;
+        slot->alive = true;
+        recount_refcount(h);
+        ev.type = SSHM_TAB_OPEN;
+        post_ev(&ev);
+        return;
+    }
+    case CMD_CLOSE: {
+        chan_t *c = chan_find_any(h, cmd->tab);
+        if (c) {
+            chan_release(h, c);
+            c->wanted = false;
+            recount_refcount(h);
+        }
+        return; /* UI-initiated close: no EOF event */
+    }
+    case CMD_INPUT: {
+        chan_t *c = chan_find_live(h, cmd->tab);
+        if (!c) {
+            return;
+        }
+        int off = 0;
+        while (off < cmd->data_len) {
+            int n = ssh_channel_write(c->ch, cmd->data + off, cmd->data_len - off);
+            if (n <= 0) {
+                ESP_LOGW(TAG, "h%d write failed: %s", h->host,
+                         ssh_get_error(h->ses));
+                break;
+            }
+            off += n;
+        }
+        return;
+    }
+    case CMD_RESIZE: {
+        chan_t *c = chan_find_live(h, cmd->tab);
+        if (c) {
+            ssh_channel_change_pty_size(c->ch, cmd->cols, cmd->rows);
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+/* ---------- per-host task ---------- */
+
+static void host_task(void *arg)
+{
+    host_t *h = arg;
+    cmd_t cmd;
+    char buf[SSHM_DATA_MAX];
+
+    if (host_connect(h) != 0) {
+        sshm_ev_t ev = {.type = SSHM_FAILED, .host = h->host, .tab = -1};
+        post_ev(&ev);
+        h->task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+    sshm_ev_t ev = {.type = SSHM_CONNECTED, .host = h->host, .tab = -1};
+    post_ev(&ev);
+
+    int64_t last_ka = esp_timer_get_time();
+    for (;;) {
+        while (xQueueReceive(h->cmdq, &cmd, 0) == pdTRUE) {
+            handle_cmd(h, &cmd);
+        }
+        service_listing(h);
+
+        for (int i = 0; i < MAX_CHANS; i++) {
+            chan_t *c = &h->chans[i];
+            if (!c->alive) {
+                continue;
+            }
+            int n = ssh_channel_read_timeout(c->ch, buf, sizeof(buf), 0, 10);
+            if (n > 0) {
+                sshm_ev_t dev = {0};
+                dev.type = SSHM_DATA;
+                dev.host = h->host;
+                dev.tab = c->tab;
+                dev.data_len = n;
+                memcpy(dev.data, buf, n);
+                post_ev(&dev);
+                h->last_activity = esp_timer_get_time();
+            } else if (n == SSH_ERROR) {
+                ESP_LOGW(TAG, "h%d chan %d read error: %s", h->host, c->tab,
+                         ssh_get_error(h->ses));
+                chan_release(h, c);
+                c->wanted = false;
+                recount_refcount(h);
+                sshm_ev_t dev = {.type = SSHM_EOF, .host = h->host, .tab = c->tab};
+                post_ev(&dev);
+            } else {
+                /* n == 0 (timeout) or SSH_AGAIN (no data yet, retry): the channel
+                 * is fine — only tear it down if it is actually EOF/closed. */
+                if (ssh_channel_is_eof(c->ch) || ssh_channel_is_closed(c->ch)) {
+                    chan_release(h, c);
+                    c->wanted = false;
+                    recount_refcount(h);
+                    sshm_ev_t dev = {.type = SSHM_EOF, .host = h->host, .tab = c->tab};
+                    post_ev(&dev);
+                    h->last_activity = esp_timer_get_time();
+                }
+            }
+        }
+
+        if (!ssh_is_connected(h->ses)) {
+            /* Session lost: keep the tabs, reconnect, then re-attach. */
+            ESP_LOGW(TAG, "h%d session lost, reconnecting", h->host);
+            for (int i = 0; i < MAX_CHANS; i++) {
+                if (h->chans[i].ch) {
+                    ssh_channel_free(h->chans[i].ch);
+                    h->chans[i].ch = NULL;
+                    h->chans[i].alive = false;
+                }
+            }
+            if (h->list_ch) {
+                ssh_channel_free(h->list_ch);
+                h->list_ch = NULL;
+                h->listing = false;
+            }
+            sshm_ev_t lost = {.type = SSHM_LOST, .host = h->host, .tab = -1};
+            post_ev(&lost);
+            host_free_session(h);
+
+            int backoff_ms = RECONNECT_MIN_MS;
+            while (!h->connected) {
+                vTaskDelay(pdMS_TO_TICKS(backoff_ms));
+                if (backoff_ms < RECONNECT_MAX_MS) {
+                    backoff_ms *= 2;
+                }
+                host_connect(h); /* sets connected on success */
+            }
+            sshm_ev_t conn = {.type = SSHM_CONNECTED, .host = h->host, .tab = -1};
+            post_ev(&conn);
+
+            for (int i = 0; i < MAX_CHANS; i++) {
+                chan_t *c = &h->chans[i];
+                if (!c->wanted || c->alive) {
+                    continue;
+                }
+                ssh_channel ch = NULL;
+                if (chan_open_tmux(h, c->tab, c->sess, c->cols, c->rows, &ch) != 0) {
+                    c->wanted = false;
+                    recount_refcount(h);
+                    sshm_ev_t fe = {.type = SSHM_FAILED, .host = h->host,
+                                    .tab = c->tab, .err = -8};
+                    post_ev(&fe);
+                } else {
+                    c->ch = ch;
+                    c->alive = true;
+                }
+            }
+            recount_refcount(h);
+            last_ka = esp_timer_get_time();
+            continue;
+        }
+
+        int64_t now = esp_timer_get_time();
+        if (now - last_ka > KEEPALIVE_US) {
+            last_ka = now;
+            int rc = ssh_global_request(h->ses, "keepalive@openssh.com", NULL, 1);
+            if (rc != SSH_OK) {
+                ESP_LOGD(TAG, "h%d keepalive rc %d", h->host, rc);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    h->task = NULL;
+    vTaskDelete(NULL);
+}
+
+static void ensure_task(host_t *h)
+{
+    if (h->task != NULL) {
+        return;
+    }
+    if (xTaskCreate(host_task, "ssh", TASK_STACK, h, 5, &h->task) != pdPASS) {
+        h->task = NULL;
+        ESP_LOGE(TAG, "h%d task create failed", h->host);
+        sshm_ev_t ev = {.type = SSHM_FAILED, .host = h->host, .tab = -1, .err = -9};
+        post_ev(&ev);
+    }
+}
+
+static void queue_cmd(host_t *h, cmd_t *cmd)
+{
+    ensure_task(h);
+    if (xQueueSend(h->cmdq, cmd, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "h%d cmd queue full", h->host);
+    }
+}
+
+/* ---------- public API ---------- */
+
+void sshm_set_hosts(const ssh_host_t *hosts, int n)
+{
+    if (n < 0) {
+        n = 0;
+    }
+    if (n > MAX_HOSTS) {
+        n = MAX_HOSTS;
+    }
+    for (int i = 0; i < n; i++) {
+        s_host_list[i] = hosts[i];
+    }
+    s_host_n = n;
+}
+
+int sshm_host_count(void)
+{
+    return s_host_n;
+}
+
+const ssh_host_t *sshm_host_get(int idx)
+{
+    if (idx < 0 || idx >= s_host_n) {
+        return NULL;
+    }
+    return &s_host_list[idx];
+}
+
+void sshm_init(void)
+{
+    s_evq = psram_queue(EV_QUEUE_LEN, sizeof(sshm_ev_t), &s_ev_store);
+    if (s_evq == NULL) {
+        ESP_LOGW(TAG, "event queue PSRAM alloc failed; using internal heap");
+        s_evq = xQueueCreate(EV_QUEUE_LEN, sizeof(sshm_ev_t));
+    }
+    for (int i = 0; i < MAX_HOSTS; i++) {
+        s_hosts[i].host = i;
+        s_hosts[i].cmdq = psram_queue(CMD_QUEUE_LEN, sizeof(cmd_t), &s_cmd_store[i]);
+        if (s_hosts[i].cmdq == NULL) {
+            ESP_LOGW(TAG, "h%d cmd queue PSRAM alloc failed; using internal heap", i);
+            s_hosts[i].cmdq = xQueueCreate(CMD_QUEUE_LEN, sizeof(cmd_t));
+        }
+        s_hosts[i].list_acc = heap_caps_malloc(SSHM_DATA_MAX, MALLOC_CAP_SPIRAM);
+    }
+    sshkey_load(); /* on-device SSH identity (NVS); generated on first use */
+}
+
+bool sshm_next_event(sshm_ev_t *ev, int timeout_ms)
+{
+    if (s_evq == NULL) {
+        return false;
+    }
+    TickType_t ticks = (timeout_ms < 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    return xQueueReceive(s_evq, ev, ticks) == pdTRUE;
+}
+
+void sshm_list_sessions(int host)
+{
+    host_t *h = host_by_idx(host);
+    if (!h) {
+        return;
+    }
+    cmd_t cmd = {.op = CMD_LIST, .tab = -1};
+    queue_cmd(h, &cmd);
+}
+
+bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows)
+{
+    host_t *h = host_by_idx(host);
+    if (!h) {
+        return false;
+    }
+    cmd_t cmd = {0};
+    cmd.op = CMD_OPEN;
+    cmd.tab = tab;
+    cmd.cols = cols;
+    cmd.rows = rows;
+    size_t sl = session ? strlen(session) : 0;
+    if (sl >= SSHM_SESS_LEN) {
+        sl = SSHM_SESS_LEN - 1;
+    }
+    if (sl > 0) {
+        memcpy(cmd.session, session, sl);
+    }
+    cmd.session[sl] = '\0';
+    queue_cmd(h, &cmd);
+    return true;
+}
+
+void sshm_close_tab(int host, int tab)
+{
+    host_t *h = host_by_idx(host);
+    if (!h) {
+        return;
+    }
+    cmd_t cmd = {.op = CMD_CLOSE, .tab = tab};
+    queue_cmd(h, &cmd);
+}
+
+void sshm_send_input(int host, int tab, const uint8_t *data, int len)
+{
+    host_t *h = host_by_idx(host);
+    if (!h || len <= 0 || len > SSHM_DATA_MAX) {
+        return;
+    }
+    cmd_t cmd = {0};
+    cmd.op = CMD_INPUT;
+    cmd.tab = tab;
+    cmd.data_len = len;
+    memcpy(cmd.data, data, len);
+    queue_cmd(h, &cmd);
+}
+
+void sshm_resize_tab(int host, int tab, int cols, int rows)
+{
+    host_t *h = host_by_idx(host);
+    if (!h) {
+        return;
+    }
+    cmd_t cmd = {.op = CMD_RESIZE, .tab = tab, .cols = cols, .rows = rows};
+    queue_cmd(h, &cmd);
+}

@@ -1,0 +1,36 @@
+# Applied AFTER the BMGR board defaults so these win.
+# The jc1060f570c board defaults enable freetype + FS adapters (for the vendor
+# LVGL demo). This firmware uses embedded bitmap fonts (lv_font_conv output)
+# and no filesystem-backed fonts/decoders, so disable them to save flash/RAM.
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_FS is not set
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_FREETYPE is not set
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_DECODER is not set
+# CONFIG_ESP_LVGL_ADAPTER_ENABLE_BUTTON is not set
+# CONFIG_LV_USE_FREETYPE is not set
+# CONFIG_LV_USE_FS_POSIX is not set
+# CONFIG_LV_USE_FS_MEMFS is not set
+# Tailscale via MicroLink (camm2325/microlink). lwIP/mbedTLS tuning mirrors
+# the component's basic_connect example; the component's own sdkconfig.defaults
+# are not applied to consumer projects, so the required bits go here.
+CONFIG_CYBERDECK_TAILSCALE=y
+CONFIG_MBEDTLS_CHACHA20_C=y
+CONFIG_MBEDTLS_POLY1305_C=y
+CONFIG_MBEDTLS_CHACHAPOLY_C=y
+CONFIG_MBEDTLS_HKDF_C=y
+CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_SO_RCVBUF=y
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+# TLS handshakes to the DERP/control plane can exceed the 5 s task WDT.
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+# Nearest DERP region for Bronnzell: 4 = Frankfurt (controlplane.tailscale.com/derpmap/default).
+CONFIG_ML_DERP_REGION=4
+# Small tailnet: shrink the NVS peer cache (24 KiB NVS partition is shared
+# with the known-WiFi store; 16 peers ≈ 1.5 KiB blob).
+CONFIG_ML_NVS_MAX_PEERS=16
+# QR widget for the tailnet pairing panel (LVGL built-in).
+CONFIG_LV_USE_QRCODE=y
+# mdi.c (lv_font_conv --format lvgl) uses RLE-compressed glyph bitmaps
+# (.bitmap_format = 1); without this LVGL refuses the glyphs -> blank icons.
+CONFIG_LV_USE_FONT_COMPRESSED=y

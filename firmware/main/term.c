@@ -1,0 +1,1134 @@
+/* VT100 terminal widget: cell grid + LVGL v9 draw API.
+ *
+ * Colors are lv_color_t (RGB888 struct in v9); the 256-color palette and
+ * true-color SGR params are converted at parse time. Cells live in PSRAM
+ * (main + alt screen + scrollback ring); rendering happens in the object's
+ * LV_EVENT_DRAW_MAIN handler: background rect, per-cell bg rects, styled text
+ * runs, cursor.
+ *
+ * Scrollback: a PSRAM ring buffer of whole lines. Full-screen scrolls push the
+ * line that leaves the top into the ring; Shift+Up/Down/PgUp/PgDn (handled in
+ * kbd.c -> ui.c -> term_scroll) move a view offset over ring+live screen.
+ *
+ * Supported: printables, CR/LF/BS/TAB, CUP/CUU/CUD/CUF/CUB/CHA/VPA, ED, EL,
+ * ECH, DCH, ICH, IL/DL/SD, DECSTBM, SGR (16/256/true, bold/underline/reverse),
+ * DECSC/DECRC, ?25 cursor, ?1049 alt screen, OSC (skipped).
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "lvgl.h"
+
+#include "term.h"
+
+/* scrollback depth in lines (PSRAM). Tunable; ~1 MB at 128 cols. */
+#define TERM_SB_LINES 1000
+
+typedef struct {
+    uint16_t ch;
+    lv_color_t fg;
+    lv_color_t bg;
+    uint8_t attr; /* 1=bold 2=reverse 4=underline */
+} cell_t;
+
+enum { ST_GROUND, ST_ESC, ST_CSI, ST_OSC, ST_ESC_INT };
+
+struct term_s {
+    lv_obj_t *obj;
+    int cols, rows;
+    const lv_font_t *font;
+    int char_w, line_h;
+    cell_t *cells;     /* cols*rows (main screen) */
+    cell_t *cells_alt; /* cols*rows (alt screen) */
+    cell_t *sb;        /* scrollback ring: sb_len*cols */
+    int sb_len;
+    int sb_head; /* index of oldest line when full */
+    int sb_count;
+    int sb_off;  /* view offset: lines scrolled up from the live bottom */
+    bool alt;
+    int cx, cy;
+    int saved_cx, saved_cy;
+    int top, bottom; /* scroll region, inclusive row indices */
+    lv_color_t pen_fg, pen_bg, fg_def, bg_def;
+    uint8_t pen_attr;
+    bool cursor_visible;
+    int utf8_need;    /* continuation bytes still pending (UTF-8 decode state) */
+    uint32_t utf8_cp; /* codepoint accumulated so far */
+    /* VT parser state — persists across term_feed calls (SSH chunks may split a sequence) */
+    int p_st;         /* ST_GROUND / ST_ESC / ST_CSI / ST_OSC */
+    int p_params[16]; /* CSI parameters */
+    int p_pn;         /* CSI parameter count */
+    bool p_priv;      /* CSI '?' private flag */
+};
+
+static lv_color_t term_fg_def(void)
+{
+    return lv_color_hex(0xFFFFFF);
+}
+static lv_color_t term_bg_def(void)
+{
+    return lv_color_hex(0x101214);
+}
+
+/* ---------- color conversion ---------- */
+
+static lv_color_t c256_to_lv(int c)
+{
+    if (c < 8) {
+        static const uint8_t rgb[8][3] = {
+            {0, 0, 0},     {255, 0, 0},   {0, 255, 0},   {255, 255, 0},
+            {0, 0, 255},   {0, 255, 255}, {255, 255, 0}, {192, 192, 192},
+        };
+        return lv_color_make(rgb[c][0], rgb[c][1], rgb[c][2]);
+    }
+    if (c < 16) {
+        static const uint8_t rgb[8][3] = {
+            {128, 128, 128}, {255, 0, 0},   {0, 255, 0},   {255, 255, 0},
+            {0, 0, 255},     {0, 255, 255}, {255, 255, 0}, {255, 255, 255},
+        };
+        int i = c - 8;
+        return lv_color_make(rgb[i][0], rgb[i][1], rgb[i][2]);
+    }
+    if (c < 232) {
+        static const uint8_t lut[6] = {0, 95, 135, 175, 215, 255};
+        int i = c - 16;
+        return lv_color_make(lut[i / 36], lut[(i / 6) % 6], lut[i % 6]);
+    }
+    int v = 8 + (c - 232) * 10;
+    return lv_color_make(v, v, v);
+}
+
+/* ---------- screen ops ---------- */
+
+static cell_t *screen(term_t *t)
+{
+    return t->alt ? t->cells_alt : t->cells;
+}
+
+static cell_t cell_blank(term_t *t)
+{
+    return (cell_t){.ch = ' ', .fg = t->fg_def, .bg = t->bg_def, .attr = 0};
+}
+
+/* ---------- scrollback ring ---------- */
+
+/* Push live main-screen line `row` into the ring (oldest kept, newest at end). */
+static void sb_push_line(term_t *t, int row)
+{
+    if (!t->sb || t->sb_len <= 0) {
+        return;
+    }
+    int idx;
+    if (t->sb_count < t->sb_len) {
+        idx = t->sb_count;
+        t->sb_count++;
+    } else {
+        idx = t->sb_head; /* overwrite oldest */
+        t->sb_head = (t->sb_head + 1) % t->sb_len;
+    }
+    memcpy(t->sb + (size_t)idx * t->cols, t->cells + (size_t)row * t->cols,
+           (size_t)t->cols * sizeof(cell_t));
+}
+
+/* Line `i` of the virtual buffer (0..sb_count+rows-1): ring lines first, then
+ * the live main screen. Only meaningful on the main screen (not alt). */
+static const cell_t *sb_line_at(term_t *t, int i)
+{
+    if (i < t->sb_count) {
+        return t->sb + (size_t)((t->sb_head + i) % t->sb_len) * t->cols;
+    }
+    return t->cells + (size_t)(i - t->sb_count) * t->cols;
+}
+
+static void clear_screen(term_t *t)
+{
+    cell_t b = cell_blank(t);
+    for (int i = 0; i < t->cols * t->rows; i++) {
+        t->cells[i] = b;
+        t->cells_alt[i] = b;
+    }
+    t->cx = t->cy = 0;
+    t->top = 0;
+    t->bottom = t->rows - 1;
+    t->sb_off = 0;
+}
+
+static void scroll_up(term_t *t, int top, int bottom, int n)
+{
+    cell_t *s = screen(t);
+    if (n <= 0) {
+        return;
+    }
+    if (n > bottom - top + 1) {
+        n = bottom - top + 1;
+    }
+    /* Full-screen scroll on the main screen: the lines leaving the top become
+     * scrollback. Region scrolls (top>0 or partial) do not. */
+    if (top == 0 && bottom == t->rows - 1 && !t->alt && t->sb) {
+        for (int k = 0; k < n; k++) {
+            sb_push_line(t, k);
+        }
+        if (t->sb_off > 0) { /* keep the view anchored to the same content */
+            t->sb_off += n;
+            if (t->sb_off > t->sb_count) {
+                t->sb_off = t->sb_count;
+            }
+        }
+    }
+    for (int y = top; y + n <= bottom; y++) {
+        memmove(&s[y * t->cols], &s[(y + n) * t->cols], t->cols * sizeof(cell_t));
+    }
+    cell_t b = cell_blank(t);
+    for (int y = bottom - n + 1; y <= bottom; y++) {
+        for (int x = 0; x < t->cols; x++) {
+            s[y * t->cols + x] = b;
+        }
+    }
+}
+
+static void scroll_down(term_t *t, int top, int bottom, int n)
+{
+    cell_t *s = screen(t);
+    if (n <= 0) {
+        return;
+    }
+    if (n > bottom - top + 1) {
+        n = bottom - top + 1;
+    }
+    for (int y = bottom; y - n >= top; y--) {
+        memmove(&s[(y + n) * t->cols], &s[y * t->cols], t->cols * sizeof(cell_t));
+    }
+    cell_t b = cell_blank(t);
+    for (int y = top; y < top + n; y++) {
+        for (int x = 0; x < t->cols; x++) {
+            s[y * t->cols + x] = b;
+        }
+    }
+}
+
+static void put_char(term_t *t, uint16_t ch)
+{
+    cell_t *s = screen(t);
+    if (t->cx >= t->cols) { /* wrap */
+        t->cx = 0;
+        t->cy++;
+        if (t->cy > t->bottom) {
+            scroll_up(t, t->top, t->bottom, 1);
+            t->cy = t->bottom;
+        }
+    }
+    s[t->cy * t->cols + t->cx] =
+        (cell_t){.ch = ch, .fg = t->pen_fg, .bg = t->pen_bg, .attr = t->pen_attr};
+    t->cx++;
+}
+
+static void line_feed(term_t *t)
+{
+    t->cy++;
+    if (t->cy > t->bottom) {
+        scroll_up(t, t->top, t->bottom, 1);
+        t->cy = t->bottom;
+    }
+}
+
+/* ---------- SGR ---------- */
+
+static void apply_sgr(term_t *t, const int *p, int n)
+{
+    if (n == 0) {
+        t->pen_fg = t->fg_def;
+        t->pen_bg = t->bg_def;
+        t->pen_attr = 0;
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        int v = p[i];
+        if (v == 0) {
+            t->pen_fg = t->fg_def;
+            t->pen_bg = t->bg_def;
+            t->pen_attr = 0;
+        } else if (v == 1) {
+            t->pen_attr |= 1;
+        } else if (v == 22) {
+            t->pen_attr &= ~1;
+        } else if (v == 4) {
+            t->pen_attr |= 4;
+        } else if (v == 24) {
+            t->pen_attr &= ~4;
+        } else if (v == 7) {
+            t->pen_attr |= 2;
+        } else if (v == 27) {
+            t->pen_attr &= ~2;
+        } else if (v >= 30 && v <= 37) {
+            t->pen_fg = c256_to_lv(v - 30);
+        } else if (v == 39) {
+            t->pen_fg = t->fg_def;
+        } else if (v >= 40 && v <= 47) {
+            t->pen_bg = c256_to_lv(v - 40);
+        } else if (v == 49) {
+            t->pen_bg = t->bg_def;
+        } else if (v >= 90 && v <= 97) {
+            t->pen_fg = c256_to_lv(v - 90 + 8);
+        } else if (v >= 100 && v <= 107) {
+            t->pen_bg = c256_to_lv(v - 100 + 8);
+        } else if (v == 38 || v == 48) {
+            lv_color_t *dst = (v == 38) ? &t->pen_fg : &t->pen_bg;
+            if (i + 1 < n && p[i + 1] == 5 && i + 2 < n) {
+                *dst = c256_to_lv(p[i + 2]);
+                i += 2;
+            } else if (i + 1 < n && p[i + 1] == 2 && i + 4 < n) {
+                *dst = lv_color_make((uint8_t)p[i + 2], (uint8_t)p[i + 3], (uint8_t)p[i + 4]);
+                i += 4;
+            }
+        }
+    }
+}
+
+/* ---------- CSI / ESC dispatch ---------- */
+
+static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
+{
+    int a0 = pn > 0 ? p[0] : 0;
+    switch (final) {
+    case 'A': {
+        t->cy -= (a0 ? a0 : 1);
+        if (t->cy < 0) t->cy = 0;
+        break;
+    }
+    case 'B': {
+        t->cy += (a0 ? a0 : 1);
+        if (t->cy >= t->rows) t->cy = t->rows - 1;
+        break;
+    }
+    case 'C': {
+        t->cx += (a0 ? a0 : 1);
+        if (t->cx >= t->cols) t->cx = t->cols - 1;
+        break;
+    }
+    case 'D': {
+        t->cx -= (a0 ? a0 : 1);
+        if (t->cx < 0) t->cx = 0;
+        break;
+    }
+    case 'E': {
+        t->cy += (a0 ? a0 : 1);
+        t->cx = 0;
+        if (t->cy >= t->rows) t->cy = t->rows - 1;
+        break;
+    }
+    case 'F': {
+        t->cy -= (a0 ? a0 : 1);
+        t->cx = 0;
+        if (t->cy < 0) t->cy = 0;
+        break;
+    }
+    case 'G':
+    case '`': {
+        t->cx = (a0 ? a0 : 1) - 1;
+        if (t->cx >= t->cols) t->cx = t->cols - 1;
+        break;
+    }
+    case 'd': {
+        t->cy = (a0 ? a0 : 1) - 1;
+        if (t->cy >= t->rows) t->cy = t->rows - 1;
+        break;
+    }
+    case 'H':
+    case 'f': {
+        int row = (pn > 0 && p[0]) ? p[0] : 1;
+        int col = (pn > 1 && p[1]) ? p[1] : 1;
+        t->cy = row - 1;
+        t->cx = col - 1;
+        if (t->cy >= t->rows) t->cy = t->rows - 1;
+        if (t->cx >= t->cols) t->cx = t->cols - 1;
+        break;
+    }
+    case 'J': {
+        cell_t *s = screen(t);
+        cell_t b = cell_blank(t);
+        int mode = pn > 0 ? p[0] : 0;
+        if (mode == 0) { /* cursor → end */
+            for (int y = t->cy; y < t->rows; y++) {
+                int from = (y == t->cy) ? t->cx : 0;
+                for (int x = from; x < t->cols; x++) s[y * t->cols + x] = b;
+            }
+        } else if (mode == 1) { /* start → cursor */
+            for (int y = 0; y <= t->cy; y++) {
+                int to = (y == t->cy) ? t->cx : t->cols - 1;
+                for (int x = 0; x <= to; x++) s[y * t->cols + x] = b;
+            }
+        } else { /* all */
+            for (int i = 0; i < t->cols * t->rows; i++) s[i] = b;
+        }
+        break;
+    }
+    case 'K': {
+        cell_t *s = screen(t);
+        cell_t b = cell_blank(t);
+        int mode = pn > 0 ? p[0] : 0;
+        int x0 = 0, x1 = t->cols - 1;
+        if (mode == 0) x0 = t->cx;      /* cursor -> end of line */
+        else if (mode == 1) x1 = t->cx; /* start of line -> cursor */
+        for (int x = x0; x <= x1 && x < t->cols; x++) s[t->cy * t->cols + x] = b;
+        break;
+    }
+    case 'X': { /* ECH */
+        cell_t *s = screen(t);
+        cell_t b = cell_blank(t);
+        int n = a0 ? a0 : 1;
+        for (int x = t->cx; x < t->cx + n && x < t->cols; x++) s[t->cy * t->cols + x] = b;
+        break;
+    }
+    case 'P': { /* DCH */
+        cell_t *s = screen(t);
+        cell_t b = cell_blank(t);
+        int n = a0 ? a0 : 1;
+        for (int x = t->cx; x + n < t->cols; x++) s[t->cy * t->cols + x] = s[t->cy * t->cols + x + n];
+        for (int x = t->cols - n; x < t->cols; x++) s[t->cy * t->cols + x] = b;
+        break;
+    }
+    case '@': { /* ICH */
+        cell_t *s = screen(t);
+        cell_t b = cell_blank(t);
+        int n = a0 ? a0 : 1;
+        for (int x = t->cols - 1; x >= t->cx + n; x--) s[t->cy * t->cols + x] = s[t->cy * t->cols + x - n];
+        for (int x = t->cx; x < t->cx + n && x < t->cols; x++) s[t->cy * t->cols + x] = b;
+        break;
+    }
+    case 'L': scroll_up(t, t->top, t->bottom, a0 ? a0 : 1); break;
+    case 'M': scroll_down(t, t->top, t->bottom, a0 ? a0 : 1); break;
+    case 'S': scroll_up(t, t->top, t->bottom, a0 ? a0 : 1); break;
+    case 'T': scroll_down(t, t->top, t->bottom, a0 ? a0 : 1); break;
+    case 'r': { /* DECSTBM */
+        int top = (pn > 0 && p[0]) ? p[0] - 1 : 0;
+        int bot = (pn > 1 && p[1]) ? p[1] - 1 : t->rows - 1;
+        if (top < bot && bot < t->rows) {
+            t->top = top;
+            t->bottom = bot;
+            t->cx = 0;
+            t->cy = top;
+        }
+        break;
+    }
+    case 'm': apply_sgr(t, p, pn); break;
+    case 'h':
+    case 'l': {
+        bool set = (final == 'h');
+        if (priv) {
+            for (int i = 0; i < pn; i++) {
+                if (p[i] == 25) {
+                    t->cursor_visible = set;
+                } else if (p[i] == 1049) {
+                    if (set && !t->alt) {
+                        t->saved_cx = t->cx;
+                        t->saved_cy = t->cy;
+                        clear_screen(t);
+                        t->alt = true;
+                    } else if (!set && t->alt) {
+                        t->alt = false;
+                        t->sb_off = 0;
+                        t->cx = t->saved_cx;
+                        t->cy = t->saved_cy;
+                        if (t->cx >= t->cols) t->cx = t->cols - 1;
+                        if (t->cy >= t->rows) t->cy = t->rows - 1;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case 'c': /* full reset */
+        clear_screen(t);
+        t->pen_fg = t->fg_def;
+        t->pen_bg = t->bg_def;
+        t->pen_attr = 0;
+        t->alt = false;
+        break;
+    default:
+        break;
+    }
+}
+
+static void esc_dispatch(term_t *t, char c)
+{
+    switch (c) {
+    case '7': t->saved_cx = t->cx; t->saved_cy = t->cy; break;
+    case '8': t->cx = t->saved_cx; t->cy = t->saved_cy; break;
+    case 'D': scroll_up(t, 0, t->rows - 1, 1); break;
+    case 'M':
+        if (t->cy == 0) scroll_down(t, 0, t->rows - 1, 1);
+        else t->cy--;
+        break;
+    default:
+        break;
+    }
+}
+
+void term_feed(term_t *t, const uint8_t *data, int len)
+{
+    /* Parser state persists across calls: SSH delivers data in chunks, so an
+     * escape sequence can be split mid-way. Load persisted state, parse, save
+     * it back. params[] is written through the pointer into the struct. */
+    int st = t->p_st;
+    int *params = t->p_params;
+    int pn = t->p_pn;
+    bool priv = t->p_priv;
+
+    for (int i = 0; i < len; i++) {
+        uint8_t b = data[i];
+        switch (st) {
+        case ST_GROUND:
+            if (t->utf8_need > 0) {
+                /* mid multi-byte sequence (state survives across feed calls) */
+                if ((b & 0xc0) == 0x80) {
+                    t->utf8_cp = (t->utf8_cp << 6) | (b & 0x3f);
+                    if (--t->utf8_need == 0) {
+                        put_char(t, (uint16_t)t->utf8_cp);
+                    }
+                } else {
+                    t->utf8_need = 0; /* invalid continuation: resync, drop byte */
+                }
+                break;
+            }
+            if (b == 0x1b) {
+                st = ST_ESC;
+            } else if (b == '\r') {
+                t->cx = 0;
+            } else if (b == '\n') {
+                line_feed(t);
+            } else if (b == 0x08) {
+                if (t->cx > 0) t->cx--;
+            } else if (b == '\t') {
+                t->cx = (t->cx + 8) & ~7;
+                if (t->cx >= t->cols) t->cx = t->cols - 1;
+            } else if (b >= 0x20 && b <= 0x7e) {
+                put_char(t, b);
+            } else if (b >= 0xc2 && b <= 0xf7) {
+                /* UTF-8 leading byte: 2/3/4-byte sequence */
+                if (b <= 0xdf) {
+                    t->utf8_need = 1;
+                    t->utf8_cp = b & 0x1f;
+                } else if (b <= 0xef) {
+                    t->utf8_need = 2;
+                    t->utf8_cp = b & 0x0f;
+                } else {
+                    t->utf8_need = 3;
+                    t->utf8_cp = b & 0x07;
+                }
+            }
+            /* 0x07 (BEL), other C0, stray continuation bytes: ignored */
+            break;
+        case ST_ESC:
+            if (b == '[') {
+                st = ST_CSI;
+                pn = 0;
+                priv = false;
+            } else if (b == ']') {
+                st = ST_OSC; /* consume OSC payload until BEL or ESC \ */
+            } else if (b >= 0x20 && b <= 0x2f) {
+                st = ST_ESC_INT; /* intermediate byte: designator seq, final byte follows */
+            } else {
+                esc_dispatch(t, (char)b);
+                st = ST_GROUND;
+            }
+            break;
+        case ST_ESC_INT:
+            /* final byte of ESC <inter> <final> (e.g. ESC ( B = ASCII charset):
+             * consumed as a no-op — only ASCII is supported, no charset switching */
+            st = ST_GROUND;
+            break;
+        case ST_OSC:
+            if (b == 0x07) {
+                st = ST_GROUND;
+            } else if (b == 0x1b) {
+                st = ST_ESC; /* ESC \ terminates; '\\' dispatch is a no-op */
+            }
+            break;
+        case ST_CSI:
+            if (b == '?') {
+                priv = true;
+            } else if (b >= '0' && b <= '9') {
+                if (pn == 0) params[pn++] = 0;
+                params[pn - 1] = params[pn - 1] * 10 + (b - '0');
+                if (params[pn - 1] > 9999) params[pn - 1] = 9999;
+            } else if (b == ';' || b == ':') {
+                if (pn < 16) params[pn++] = 0;
+            } else if (b >= 0x40 && b <= 'z') {
+                csi_dispatch(t, (char)b, params, pn, priv);
+                st = ST_GROUND;
+            } else {
+                st = ST_GROUND; /* unknown intermediate: bail */
+            }
+            break;
+        default:
+            st = ST_GROUND;
+            break;
+        }
+    }
+    t->p_st = st;
+    t->p_pn = pn;
+    t->p_priv = priv;
+    lv_obj_invalidate(t->obj);
+}
+
+static long g_term_draws = 0;
+void term_debug(term_t *t)
+{
+    int nb_main = 0, nb_alt = 0;
+    size_t n = (size_t)t->cols * t->rows;
+    for (size_t i = 0; i < n; i++) {
+        if (t->cells[i].ch > 32) nb_main++;
+        if (t->cells_alt && t->cells_alt[i].ch > 32) nb_alt++;
+    }
+    ESP_LOGI("termdbg",
+             "alt=%d cx=%d cy=%d curvis=%d top=%d bot=%d sb_off=%d sb_count=%d nb_main=%d nb_alt=%d draws=%ld",
+             t->alt, t->cx, t->cy, t->cursor_visible, t->top, t->bottom,
+             t->sb_off, t->sb_count, nb_main, nb_alt, g_term_draws);
+
+    /* dump grid rows to find where GPU lines are */
+    for (int y = 0; y < t->rows; y++) {
+        char line[256];
+        int pos = 0;
+        for (int x = 0; x < t->cols && pos < 200; x++) {
+            uint16_t ch = t->cells[y * t->cols + x].ch;
+            if (ch >= 32 && ch <= 126) line[pos++] = (char)ch;
+        }
+        line[pos] = '\0';
+        if (pos > 0) ESP_LOGI("grid", "row %2d: %.140s", y, line);
+    }
+}
+
+/* ---------- rendering ---------- */
+
+static inline bool color_eq(lv_color_t a, lv_color_t b)
+{
+    return a.red == b.red && a.green == b.green && a.blue == b.blue;
+}
+
+static void draw_cell_bg(lv_layer_t *layer, int ox, int oy, term_t *t, int x, int y,
+                         lv_color_t bg)
+{
+    lv_draw_rect_dsc_t rd;
+    lv_draw_rect_dsc_init(&rd);
+    rd.bg_color = bg;
+    rd.bg_opa = LV_OPA_COVER;
+    rd.radius = 0;
+    lv_area_t a = {
+        .x1 = ox + x * t->char_w,
+        .y1 = oy + y * t->line_h,
+        .x2 = ox + (x + 1) * t->char_w,
+        .y2 = oy + (y + 1) * t->line_h,
+    };
+    lv_draw_rect(layer, &rd, &a);
+}
+
+static void draw_text_run(lv_layer_t *layer, int ox, int oy, term_t *t, int x, int y,
+                          const char *text, int len, lv_color_t fg, uint8_t attr)
+{
+    lv_draw_label_dsc_t ld;
+    lv_draw_label_dsc_init(&ld);
+    ld.text = text;
+    ld.text_length = len;
+    ld.font = t->font;
+    ld.color = fg;
+    lv_area_t a = {
+        .x1 = ox + x * t->char_w,
+        .y1 = oy + y * t->line_h,
+        .x2 = ox + (x + len) * t->char_w,
+        .y2 = oy + (y + 1) * t->line_h,
+    };
+    lv_draw_label(layer, &ld, &a);
+    if (attr & 1) { /* pseudo-bold: second pass shifted 1px */
+        ld.ofs_x = 1;
+        lv_draw_label(layer, &ld, &a);
+        ld.ofs_x = 0;
+    }
+    if (attr & 4) { /* underline */
+        lv_draw_rect_dsc_t rd;
+        lv_draw_rect_dsc_init(&rd);
+        rd.bg_color = fg;
+        rd.bg_opa = LV_OPA_COVER;
+        rd.radius = 0;
+        lv_area_t u = {
+            .x1 = a.x1,
+            .y1 = a.y2,
+            .x2 = a.x2,
+            .y2 = a.y2,
+        };
+        lv_draw_rect(layer, &rd, &u);
+    }
+}
+
+/* ---------- procedural glyphs: box-drawing + block elements ---------- */
+
+static bool is_procedural_glyph(uint16_t ch)
+{
+    return (ch >= 0x2500 && ch <= 0x257f) /* box drawing */
+        || (ch >= 0x2580 && ch <= 0x259f) /* block elements */
+        || (ch >= 0x2800 && ch <= 0x28ff) /* braille */
+        || ch == 0x25a0                   /* ■ black square */
+        || ch == 0x25b2 || ch == 0x25bc   /* ▲ ▼ triangles */
+        || ch == 0x00b0                   /* ° degree */
+        || (ch >= 0x2190 && ch <= 0x2193)/* ← ↑ → ↓ arrows */
+        || ch == 0x00b9 || ch == 0x00b2 || ch == 0x00b3 || ch == 0x2074 /* ¹²³⁴ */
+        || ch == 0x21b5;                  /* ↵ return */
+}
+
+/* direction bitmask for a box-drawing codepoint: 1=up 2=down 4=left 8=right */
+static int box_dirs(uint16_t cp)
+{
+    switch (cp) {
+        /* light */
+        case 0x2500: return 0x0c; /* ─ */
+        case 0x2502: return 0x03; /* │ */
+        case 0x250c: return 0x0a; /* ┌ */
+        case 0x2510: return 0x06; /* ┐ */
+        case 0x2514: return 0x09; /* └ */
+        case 0x2518: return 0x05; /* ┘ */
+        case 0x251c: return 0x0b; /* ├ */
+        case 0x2524: return 0x07; /* ┤ */
+        case 0x252c: return 0x0e; /* ┬ */
+        case 0x2534: return 0x0d; /* ┴ */
+        case 0x253c: return 0x0f; /* ┼ */
+        /* heavy */
+        case 0x2501: return 0x0c;
+        case 0x2503: return 0x03;
+        case 0x250f: return 0x0a;
+        case 0x2513: return 0x06;
+        case 0x2517: return 0x09;
+        case 0x251b: return 0x05;
+        case 0x2523: return 0x0b;
+        case 0x252b: return 0x07;
+        case 0x2533: return 0x0e;
+        case 0x253b: return 0x0d;
+        case 0x254b: return 0x0f;
+        /* double */
+        case 0x2550: return 0x0c;
+        case 0x2551: return 0x03;
+        case 0x2554: return 0x0a;
+        case 0x2557: return 0x06;
+        case 0x255a: return 0x09;
+        case 0x255d: return 0x05;
+        case 0x2560: return 0x0b;
+        case 0x2563: return 0x07;
+        case 0x2566: return 0x0e;
+        case 0x2569: return 0x0d;
+        case 0x256c: return 0x0f;
+        default: return 0;
+    }
+}
+
+static void fill_rect(lv_layer_t *layer, int x1, int y1, int x2, int y2, lv_color_t c)
+{
+    lv_draw_rect_dsc_t rd;
+    lv_draw_rect_dsc_init(&rd);
+    rd.bg_color = c;
+    rd.bg_opa = LV_OPA_COVER;
+    rd.radius = 0;
+    lv_area_t a = { .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2 };
+    lv_draw_rect(layer, &rd, &a);
+}
+
+static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
+                                  int x, int y, uint16_t ch, lv_color_t fg)
+{
+    int cw = t->char_w, lh = t->line_h;
+    int left = ox + x * cw;
+    int top = oy + y * lh;
+    int right = left + cw;
+    int bottom = top + lh;
+    int thick = lh >= 12 ? 2 : 1;
+
+    if (ch >= 0x2500 && ch <= 0x257f) {
+        int dirs = box_dirs(ch);
+        if (!dirs) return;
+        int cx = left + cw / 2;
+        int cy = top + lh / 2;
+        if (dirs & 1) fill_rect(layer, cx - thick / 2, top, cx + thick / 2, cy, fg);    /* up */
+        if (dirs & 2) fill_rect(layer, cx - thick / 2, cy, cx + thick / 2, bottom, fg); /* down */
+        if (dirs & 4) fill_rect(layer, left, cy - thick / 2, cx, cy + thick / 2, fg);   /* left */
+        if (dirs & 8) fill_rect(layer, cx, cy - thick / 2, right, cy + thick / 2, fg);  /* right */
+        return;
+    }
+
+    /* block elements */
+    if (ch == 0x2588) {                              /* █ full block */
+        fill_rect(layer, left, top, right, bottom, fg);
+    } else if (ch == 0x2580) {                       /* ▀ upper half */
+        fill_rect(layer, left, top, right, top + lh / 2, fg);
+    } else if (ch == 0x2584) {                       /* ▄ lower half */
+        fill_rect(layer, left, top + lh / 2, right, bottom, fg);
+    } else if (ch == 0x258c) {                       /* ▌ left half */
+        fill_rect(layer, left, top, left + cw / 2, bottom, fg);
+    } else if (ch == 0x2590 || ch == 0x2595) {       /* ▐ ▕ right half */
+        fill_rect(layer, left + cw / 2, top, right, bottom, fg);
+    } else if (ch >= 0x2581 && ch <= 0x2587) {       /* ▁▂▃▄▅▆▇ bottom n/8 */
+        int n = ch - 0x2580;
+        int h = lh * n / 8;
+        fill_rect(layer, left, bottom - h, right, bottom, fg);
+    } else if (ch >= 0x2591 && ch <= 0x2593) {       /* ░▒▓ shades: dot grid */
+        int dens = ch - 0x2590; /* 1=light 2=medium 3=dark */
+        int bs = 2;
+        int idx = 0;
+        for (int yy = top; yy < bottom; yy += bs) {
+            for (int xx = left; xx < right; xx += bs) {
+                bool fill;
+                if (dens == 2) fill = (idx % 2) == 0;      /* ~50% checkerboard */
+                else if (dens == 1) fill = (idx % 4) == 0; /* ~25% */
+                else fill = (idx % 4) != 0;                 /* ~75% */
+                if (fill) fill_rect(layer, xx, yy, xx + bs - 1, yy + bs - 1, fg);
+                idx++;
+            }
+        }
+    }
+    /* braille: 2x4 dot matrix (U+2800..U+28FF) — btop meter/graph glyphs */
+    if (ch >= 0x2800 && ch <= 0x28ff) {
+        int bits = ch & 0xff;
+        static const uint8_t colx[8] = { 0, 0, 0, 1, 1, 1, 0, 1 };
+        static const uint8_t rowy[8] = { 0, 1, 2, 0, 1, 2, 3, 3 };
+        int d = lh >= 12 ? 2 : 1;
+        for (int b = 0; b < 8; b++) {
+            if (bits & (1 << b)) {
+                int px = left + (colx[b] ? cw * 3 / 4 : cw / 4);
+                int py = top + lh * (2 * rowy[b] + 1) / 8;
+                fill_rect(layer, px - d, py - d, px + d, py + d, fg);
+            }
+        }
+        return;
+    }
+    /* ■ black square */
+    if (ch == 0x25a0) {
+        fill_rect(layer, left + 1, top + 1, right - 1, bottom - 1, fg);
+        return;
+    }
+    /* ▲ ▼ triangles */
+    if (ch == 0x25b2 || ch == 0x25bc) {
+        bool up = (ch == 0x25b2);
+        int cx = left + cw / 2;
+        for (int yy = top; yy < bottom; yy++) {
+            int t = (yy - top) * 255 / (lh > 0 ? lh : 1); /* 0 top .. 255 bottom */
+            int frac = up ? t : 255 - t;
+            int hw = cw * frac / 510;
+            fill_rect(layer, cx - hw, yy, cx + hw, yy, fg);
+        }
+        return;
+    }
+    /* ° degree: small circle near the top */
+    if (ch == 0x00b0) {
+        int r = lh / 6; if (r < 2) r = 2;
+        int cx = left + cw / 2, cy = top + r + 1;
+        for (int dy = -r; dy <= r; dy++) {
+            int n = r * r - dy * dy, w = 0;
+            while ((w + 1) * (w + 1) <= n) w++;
+            fill_rect(layer, cx - w, cy + dy, cx + w, cy + dy, fg);
+        }
+        return;
+    }
+    /* ← ↑ → ↓ arrows: shaft + triangular head */
+    if (ch >= 0x2190 && ch <= 0x2193) {
+        int cx = left + cw / 2, cy = top + lh / 2;
+        int dir = ch - 0x2190; /* 0=left 1=up 2=right 3=down */
+        int head = (cw < lh ? cw : lh) / 3; if (head < 3) head = 3;
+        if (dir == 0)      fill_rect(layer, left, cy - thick / 2, right - head, cy + thick / 2, fg);
+        else if (dir == 2) fill_rect(layer, left + head, cy - thick / 2, right, cy + thick / 2, fg);
+        else if (dir == 1) fill_rect(layer, cx - thick / 2, top + head, cx + thick / 2, bottom, fg);
+        else               fill_rect(layer, cx - thick / 2, top, cx + thick / 2, bottom - head, fg);
+        for (int i = 0; i < head; i++) {
+            int hw;
+            if (dir == 0)      { hw = lh * i / (2 * head); fill_rect(layer, left + i, cy - hw, left + i, cy + hw, fg); }
+            else if (dir == 2) { hw = lh * i / (2 * head); fill_rect(layer, right - 1 - i, cy - hw, right - 1 - i, cy + hw, fg); }
+            else if (dir == 1) { hw = cw * i / (2 * head); fill_rect(layer, cx - hw, top + i, cx + hw, top + i, fg); }
+            else               { hw = cw * i / (2 * head); fill_rect(layer, cx - hw, bottom - 1 - i, cx + hw, bottom - 1 - i, fg); }
+        }
+        return;
+    }
+    /* superscript digits ¹²³⁴: tiny 3x5 pixel glyphs, raised to top-right */
+    {
+        int dg = -1;
+        if (ch == 0x00b9) dg = 0;
+        else if (ch == 0x00b2) dg = 1;
+        else if (ch == 0x00b3) dg = 2;
+        else if (ch == 0x2074) dg = 3;
+        if (dg >= 0) {
+            static const uint8_t gd[4][5] = {
+                { 0x2, 0x6, 0x2, 0x2, 0x7 }, /* 1 */
+                { 0x7, 0x1, 0x7, 0x4, 0x7 }, /* 2 */
+                { 0x7, 0x1, 0x7, 0x1, 0x7 }, /* 3 */
+                { 0x5, 0x5, 0x7, 0x1, 0x1 }, /* 4 */
+            };
+            int bh = lh / 2;
+            int bw = cw / 2 + 1;
+            int sx = left + cw - bw; if (sx < left) sx = left;
+            int sy = top + 1;
+            for (int r = 0; r < 5; r++) {
+                uint8_t rb = gd[dg][r];
+                for (int c = 0; c < 3; c++) {
+                    if (rb & (1 << (2 - c))) {
+                        int x1 = sx + c * bw / 3, x2 = sx + (c + 1) * bw / 3 - 1;
+                        int y1 = sy + r * bh / 5, y2 = sy + (r + 1) * bh / 5 - 1;
+                        if (x2 < x1) x2 = x1;
+                        if (y2 < y1) y2 = y1;
+                        fill_rect(layer, x1, y1, x2, y2, fg);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    /* ↵ return: shaft down, turn left, left-pointing arrowhead */
+    if (ch == 0x21b5) {
+        int sx = left + cw * 3 / 4;
+        int by = top + lh * 2 / 3;
+        fill_rect(layer, sx - thick / 2, top + 1, sx + thick / 2, by, fg);
+        fill_rect(layer, left + 1, by - thick / 2, sx, by + thick / 2, fg);
+        int ah = lh / 4; if (ah < 2) ah = 2;
+        for (int i = 0; i < ah; i++) {
+            fill_rect(layer, left + 1 + i, by - i, left + 1 + i, by + i, fg);
+        }
+        return;
+    }
+    /* quadrant / other block elements: not drawn */
+}
+
+static void term_draw_cb(lv_event_t *e)
+{
+    g_term_draws++;
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_obj_t *obj = lv_event_get_current_target(e);
+    term_t *t = lv_obj_get_user_data(obj);
+    if (!t || !t->cells) {
+        return;
+    }
+
+    /* background first, so text always sits on the terminal colour */
+    lv_area_t full;
+    lv_obj_get_content_coords(obj, &full);
+    int ox = full.x1, oy = full.y1;
+    {
+        lv_draw_rect_dsc_t rd;
+        lv_draw_rect_dsc_init(&rd);
+        rd.bg_color = t->bg_def;
+        rd.bg_opa = LV_OPA_COVER;
+        rd.radius = 0;
+        lv_draw_rect(layer, &rd, &full);
+    }
+
+    cell_t *s = screen(t);
+    bool scrolled = (t->sb_off > 0) && !t->alt && t->sb && t->sb_count > 0;
+    char textbuf[256];
+
+    for (int y = 0; y < t->rows; y++) {
+        const cell_t *rowp;
+        if (scrolled) {
+            int i = t->sb_count - t->sb_off + y;
+            if (i < 0) i = 0;
+            if (i >= t->sb_count + t->rows) i = t->sb_count + t->rows - 1;
+            rowp = sb_line_at(t, i);
+        } else {
+            rowp = s + (size_t)y * t->cols;
+        }
+        int x = 0;
+        while (x < t->cols) {
+            const cell_t *c = &rowp[x];
+            lv_color_t fg = c->fg, bg = c->bg;
+            uint8_t attr = c->attr;
+            if (attr & 2) { /* reverse */
+                lv_color_t tmp = fg;
+                fg = bg;
+                bg = tmp;
+            }
+            if (is_procedural_glyph(c->ch)) {
+                if (!color_eq(bg, t->bg_def)) {
+                    draw_cell_bg(layer, ox, oy, t, x, y, bg);
+                }
+                draw_procedural_glyph(layer, ox, oy, t, x, y, c->ch, fg);
+                x++;
+                continue;
+            }
+            int x0 = x;
+            while (x < t->cols) {
+                if (is_procedural_glyph(rowp[x].ch)) break; /* procedural cells end the run */
+                const cell_t *c2 = &rowp[x];
+                lv_color_t f2 = c2->fg, b2 = c2->bg;
+                if (c2->attr & 2) {
+                    lv_color_t tmp = f2;
+                    f2 = b2;
+                    b2 = tmp;
+                }
+                if (!color_eq(f2, fg) || !color_eq(b2, bg) || (c2->attr & ~2) != (attr & ~2)) {
+                    break;
+                }
+                x++;
+            }
+            int tn = x - x0;
+            if (tn <= 0) { x++; continue; } /* safety */
+            if (tn > (int)sizeof(textbuf) - 1) tn = (int)sizeof(textbuf) - 1;
+            for (int i = 0; i < tn; i++) {
+                uint16_t ch = rowp[x0 + i].ch;
+                textbuf[i] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
+            }
+            textbuf[tn] = '\0';
+            if (!color_eq(bg, t->bg_def)) {
+                for (int i = x0; i < x0 + tn; i++) {
+                    draw_cell_bg(layer, ox, oy, t, i, y, bg);
+                }
+            }
+            draw_text_run(layer, ox, oy, t, x0, y, textbuf, tn, fg, attr);
+        }
+    }
+
+    /* cursor only on the live (unscrolled) view */
+    if (!scrolled && t->cursor_visible && t->cx < t->cols && t->cy < t->rows) {
+        int x = t->cx, y = t->cy;
+        draw_cell_bg(layer, ox, oy, t, x, y, t->pen_fg);
+        const cell_t *c = &s[y * t->cols + x];
+        if (c->ch >= 0x20 && c->ch <= 0x7e) {
+            char ch = (char)c->ch;
+            lv_draw_label_dsc_t ld;
+            lv_draw_label_dsc_init(&ld);
+            ld.text = &ch;
+            ld.text_length = 1;
+            ld.font = t->font;
+            ld.color = t->pen_bg;
+            lv_area_t a = {
+                .x1 = ox + x * t->char_w,
+                .y1 = oy + y * t->line_h,
+                .x2 = ox + (x + 1) * t->char_w,
+                .y2 = oy + (y + 1) * t->line_h,
+            };
+            lv_draw_label(layer, &ld, &a);
+        }
+    }
+}
+
+/* ---------- lifecycle ---------- */
+
+static void alloc_cells(term_t *t)
+{
+    size_t n = (size_t)t->cols * t->rows * sizeof(cell_t);
+    t->cells = heap_caps_malloc(n * 2, MALLOC_CAP_SPIRAM);
+    t->cells_alt = t->cells ? (cell_t *)((uint8_t *)t->cells + n) : NULL;
+}
+
+static void alloc_sb(term_t *t)
+{
+    size_t n = (size_t)TERM_SB_LINES * t->cols * sizeof(cell_t);
+    t->sb = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+    if (t->sb) {
+        t->sb_len = TERM_SB_LINES;
+    } else {
+        t->sb_len = 0; /* scrollback disabled if PSRAM exhausted */
+        ESP_LOGW("term", "no PSRAM for scrollback");
+    }
+    t->sb_head = 0;
+    t->sb_count = 0;
+    t->sb_off = 0;
+}
+
+term_t *term_create(lv_obj_t *parent, int cols, int rows, const lv_font_t *font)
+{
+    term_t *t = calloc(1, sizeof(term_t));
+    if (!t) {
+        return NULL;
+    }
+    t->font = font;
+    t->fg_def = term_fg_def();
+    t->bg_def = term_bg_def();
+    t->pen_fg = t->fg_def;
+    t->pen_bg = t->bg_def;
+    t->cursor_visible = true;
+
+    t->obj = lv_obj_create(parent);
+    lv_obj_set_size(t->obj, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(t->obj, t->bg_def, 0);
+    lv_obj_set_style_bg_opa(t->obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(t->obj, 0, 0);
+    lv_obj_set_style_radius(t->obj, 0, 0);
+    lv_obj_set_user_data(t->obj, t);
+    lv_obj_add_event_cb(t->obj, term_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+
+    lv_font_glyph_dsc_t d;
+    lv_font_get_glyph_dsc(font, &d, 'M', 'M');
+    t->char_w = d.adv_w > 0 ? d.adv_w : 8;
+    t->line_h = lv_font_get_line_height(font);
+
+    term_set_grid(t, cols, rows, font);
+    return t;
+}
+
+void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
+{
+    if (cols <= 0 || rows <= 0) {
+        return;
+    }
+    if (t->cells) {
+        heap_caps_free(t->cells);
+        t->cells = NULL;
+        t->cells_alt = NULL;
+    }
+    if (t->sb) {
+        heap_caps_free(t->sb);
+        t->sb = NULL;
+    }
+    t->font = font;
+    lv_font_glyph_dsc_t d;
+    lv_font_get_glyph_dsc(font, &d, 'M', 'M');
+    t->char_w = d.adv_w > 0 ? d.adv_w : 8;
+    t->line_h = lv_font_get_line_height(font);
+    t->cols = cols;
+    t->rows = rows;
+    alloc_cells(t);
+    alloc_sb(t);
+    clear_screen(t);
+    t->pen_fg = t->fg_def;
+    t->pen_bg = t->bg_def;
+    t->pen_attr = 0;
+    lv_obj_invalidate(t->obj);
+}
+
+void term_destroy(term_t *t)
+{
+    if (!t) {
+        return;
+    }
+    if (t->obj) {
+        lv_obj_del(t->obj);
+    }
+    if (t->cells) {
+        heap_caps_free(t->cells);
+    }
+    if (t->sb) {
+        heap_caps_free(t->sb);
+    }
+    free(t);
+}
+
+int term_cols(const term_t *t)
+{
+    return t ? t->cols : 0;
+}
+
+int term_rows(const term_t *t)
+{
+    return t ? t->rows : 0;
+}
+
+lv_obj_t *term_obj(const term_t *t)
+{
+    return t ? t->obj : NULL;
+}
+
+void term_scroll(term_t *t, int delta_lines)
+{
+    if (!t || !t->sb || t->sb_count == 0) {
+        return;
+    }
+    /* delta>0 scrolls toward newer (down), delta<0 toward older (up) */
+    t->sb_off -= delta_lines;
+    if (t->sb_off < 0) t->sb_off = 0;
+    if (t->sb_off > t->sb_count) t->sb_off = t->sb_count;
+    lv_obj_invalidate(t->obj);
+}

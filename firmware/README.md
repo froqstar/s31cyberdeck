@@ -1,0 +1,119 @@
+# S31 cyberdeck firmware (bare metal, ESP-IDF 6.1.1 / LVGL 9.6.0)
+
+Thin-client cyberdeck for the Guition **JC1060F570C** (ESP32-S31, 7" 1024x600).
+Board = IO only: SSH + tmux views to Linux machines, everything else remote.
+See `../README.md` (project) and `../UI.md` (UI design) for the full context.
+
+## Build
+
+ESP32-S31 is a **preview** target in IDF 6.1 → every `idf.py` command needs
+`--preview`:
+
+```sh
+source ~/esp/esp-idf-v6.1.1/export.sh
+cd firmware
+idf.py --preview set-target esp32s31
+idf.py --preview bmgr -b jc1060f570c     # generates components/gen_bmgr_codes/
+idf.py --preview build
+idf.py --preview flash monitor           # CN2 UART0 header (VIN/UART0/GND)
+```
+
+Re-run `bmgr` after changing anything under the board YAML; re-run `set-target`
+only when switching chips (delete `build/` + `components/gen_bmgr_codes/` first).
+
+**Status: full build green** (2026-12-10): all modules compile, `cyberdeck.bin`
+≈1.9 MB. Since the first green build: SSH auto-reconnect with backoff (tabs
+survive a dropped session), command/event queues moved to PSRAM, `tmux ls`
+made non-blocking (incremental read, never stalls the host task), and terminal
+scrollback (PSRAM line ring, Shift+↑/↓/PgUp/PgDn). 2026-12-10 (later): plain
+WireGuard stub replaced by **MicroLink/Tailscale** (`ml.c`, component
+`camm2325/microlink` 2.3.0) + on-screen **tailnet pairing QR** (LVGL
+`lv_qrcode`) — build green, `cyberdeck.bin` 2,218,544 B, microlink +
+wireguard + qrcode symbols linked. 2026-12-10 (later): device-password
+**lock screen** — on every boot while a password is in NVS, a fullscreen
+masked-password field (`ui.c`) consumes all keyboard input until Enter
+confirms it (wrong → field clears; correct → normal UI); wake hook
+`ui_lock_show()` for the future power manager, boot check in `ui_init`.
+2026-12-11 (later): **on-device SSH identity + tailnet host auto-discovery** —
+`sshkey.c` (ed25519 generated on first use, private key base64 in NVS,
+in-memory `ssh_userauth_publickey`, one retry on cold connect), host list fed
+at runtime from the MicroLink peer table (`sshm_set_hosts`), pubkey panel
+behind the top-bar key icon (QR + text line), empty-host hint in the
+dropdown. Build green, `cyberdeck.bin` 2,222,464 B.
+Verified headless in `sim_native` (locked / typed / wrong / unlocked;
+empty/populated host dropdown; pubkey panel; real SSH selftest against local
+sshd + tmux) + build green. Remaining warnings are non-blocking (LVGL
+`lv_obj_add_flag` → `lv_obj_set_hidden`, `lv_list` → flex column). Not yet flashed/run on hardware.
+
+## Configuration
+
+`idf.py --preview menuconfig` → **Cyberdeck**:
+- SSH user + peer-prefix filter (hosts are discovered at runtime from online tailnet peers),
+- default WiFi SSID/pass (saved as a known network on first boot),
+- keyboard UART number + RX GPIO,
+- battery ADC GPIO,
+- Tailscale (MicroLink): auth key / device name / control plane / DERP region
+  under **MicroLink V2 Configuration** (empty auth key → interactive-login URL
+  in the log once). With no saved pairing, a **QR panel** ("tailnet pairing")
+  shows on screen at every start until paired (scan with a phone → approve →
+  device joins by itself; keys persist in NVS).
+
+Hosts are discovered at runtime from online tailnet peers (no hardcoded list);
+each is reached as `CONFIG_CYBERDECK_SSH_USER` using the deck's own ed25519 key
+(generated on first boot, private key in NVS, pubkey pasted into each host's
+`authorized_keys`). Host-key verification is off — tailnet membership is the
+trust boundary. Known WiFi networks are stored in NVS and manageable from the
+UI (WiFi picker: connect/forget).
+
+## Architecture
+
+| Module | Role |
+|---|---|
+| `display.c` | BMGR `display_lcd` (generic RGB 1024x600) + `esp_lvgl_adapter` + backlight (LEDC ch1, GPIO52) |
+| `ui.c` | Port of `sim/main.c`: top bar, panes, tab bars, dropdowns, WiFi picker, split toggle |
+| `term.c` | VT100-subset terminal: cell grid + `lv_draw_label` renderer (SGR 16/256/24-bit, cursor, ?1049 alt screen, scroll region, pseudo-bold) + PSRAM scrollback ring |
+| `sshmgr.c` | Runtime host list (fed from tailnet peers via `sshm_set_hosts`, cap `SSHM_MAX_HOSTS`), one libssh session per host, one channel per tmux view (`tmux new -A -s NAME`); in-memory pubkey auth (`ssh_userauth_publickey`), one retry on cold connect; per-host command queue + shared event queue (PSRAM-backed); auto-reconnect with backoff; non-blocking `tmux ls`; keepalive |
+| `sshkey.c` | On-device SSH identity: ed25519 keypair generated on first use, private key persisted base64 in NVS (never leaves the deck); exports the `authorized_keys` line for the pubkey QR panel; `sshm_init` loads it |
+| `kbd.c` | UART keyboard: 8-byte HID boot reports → diff → press events → LVGL keys (overlay mode) or terminal bytes (terminal mode) |
+| `net.c` | WiFi STA (native on S31), scan/RSSI for the picker, known networks in NVS, battery ADC |
+| `ml.c` | MicroLink (Tailscale) glue: init + start on first WiFi IP, state logging, `ml_pairing_url()` for the on-screen pairing QR (LVGL `lv_qrcode` panel, ui_task polls 2 s); peer table → host list (`sshm_set_hosts`, online peers only, `CONFIG_CYBERDECK_PEER_PREFIX` filter) |
+
+Threading: libssh sessions are touched only by their own task (per-session
+calls are not thread-safe); UI mutations run in `ui_task` under
+`esp_lv_adapter_lock`; LVGL callbacks run in the adapter task.
+
+## Fonts
+
+`main/fonts/` = lv_font_conv output (bitmap, embedded — no runtime TTF parsing):
+- `spleen16.c` — Spleen 8x16 @16px, 1bpp (UI + single-view terminal, 128 cols)
+- `spleen12.c` — Spleen 6x12 @12px, 1bpp (split-view terminal, 85 cols ≥ btop's 80)
+- `mdi.c` — Material Design Icons subset @20px, 4bpp (split/arrows/plus/wifi/minus/key)
+
+Regenerate with `npx lv_font_conv` (see `../UI.md` §2 for codepoints).
+
+**Pitfall (fixed 2026-12-10):** lv_font_conv `--format lvgl` emits RLE-compressed
+glyph bitmaps (`.bitmap_format = 1`). LVGL only decodes those when
+`LV_USE_FONT_COMPRESSED` is on; with it off, `lv_font_fmt_txt.c` refuses the glyphs
+and every MDI icon renders blank. Fix = enable compression, NOT flip the flag:
+- firmware: `CONFIG_LV_USE_FONT_COMPRESSED=y` (sdkconfig.defaults.app).
+- sim: `LV_USE_FONT_COMPRESSED 1` (sim_native/lv_conf.h).
+After regenerating a font, keep `.bitmap_format = 1` and compression enabled.
+
+## TODO / open hardware items
+
+- Keyboard UART RX GPIO unresolved (schematic: `TX1_1` nets exist, no identified
+  header) — set `CYBERDECK_KBD_UART_RX_GPIO` once known; firmware no-ops without it.
+- `BAT_ADC` GPIO + divider unknown — voltage label disabled until configured.
+- Runtime verification (WiFi on the S31 hosted radio, SSH session, tailnet
+  session via MicroLink) is hardware-blocked; all spikes so far are
+  build-level (see `../README.md`). On-target specifics still open: NVS key
+  round-trip across reboot, in-memory pubkey-auth sequence against a real
+  server, tailnet peer discovery + first-connect latency over the WG tunnel
+  (retry added, unverified).
+- Host-key checking is off **by design** — tailnet membership is the safety
+  net; no known_hosts store (explicitly not wanted).
+- ~~**Initial provisioning flow**~~ — **done 2026-12-10**: 3-page first-boot
+  wizard (identity → WiFi → tailnet QR) shown while device name / password /
+  pairing are missing from NVS (`main/prov.c`); Done closes only once the
+  tailnet is joined; `sshm_init`/`ml_init` deferred until then. Build-level +
+  headless sim (`sim_native`) verified; hardware-blocked.

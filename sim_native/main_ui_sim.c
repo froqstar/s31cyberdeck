@@ -1,0 +1,275 @@
+/* Headless render harness for the real firmware ui.c: offscreen LVGL
+ * display, stubbed peripherals (uistub). Wizard states are driven by stub
+ * state + injected keypad events; each run renders one state to a PPM.
+ *
+ * Examples:
+ *   --png p1.ppm                      first boot -> page 1 (empty fields)
+ *   --png p2.ppm --prov deck,secret   identity stored -> page 2 (wifi form)
+ *   --png p3.ppm --prov deck,secret --wifi   page 2 connected -> page 3 QR
+ *   --png p3j.ppm --prov deck,secret --wifi --joined   page 3 joined state
+ *   --png flow.ppm --type deck,secret --wifi   types page 1, clicks Next,
+ *                                              then wifi comes up -> page 3
+ *
+ * Lock screen (boot with a device password stored, prov complete):
+ *   --png lock.ppm --prov deck,secret --paired        lock screen, empty field
+ *   --png locktype.ppm ... --unlock type              typed password (masked)
+ *   --png lockwrong.ppm ... --unlock wrong            wrong+Enter -> field cleared
+ *   --png unlocked.ppm ... --unlock correct           correct+Enter -> normal UI
+ *
+ * Normal UI (post-wizard/lock) overlays:
+ *   --png dd.ppm ... --dd                     host dropdown (hint if no peers)
+ *   --png ddh.ppm ... --hosts a,b,c --dd      host dropdown with fake peers
+ *   --png key.ppm ... --sshkey                SSH public-key panel
+ */
+#include <getopt.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "display.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "kbd.h"
+#include "lvgl.h"
+
+#include "prov.h"
+#include "sshmgr.h"
+#include "stub.h"
+#include "ui.h"
+
+#define SCREEN_W 1024
+#define SCREEN_H 600
+
+static uint8_t *g_fb = NULL; /* XRGB8888 */
+static lv_display_t *g_disp = NULL;
+
+static void flush_cb(lv_display_t *d, const lv_area_t *area, uint8_t *px_map)
+{
+    (void)area; (void)px_map;
+    /* FULL render mode draws straight into g_fb; signal ready or LVGL
+     * considers the buffer busy and stops after the first frame. */
+    lv_display_flush_ready(d);
+}
+
+static void dump_ppm(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "cannot open %s\n", path);
+        return;
+    }
+    fprintf(f, "P6\n%d %d\n255\n", SCREEN_W, SCREEN_H);
+    const uint32_t *px = (const uint32_t *)g_fb;
+    for (int i = 0; i < SCREEN_W * SCREEN_H; i++) {
+        uint32_t v = px[i];
+        fputc((v >> 16) & 0xFF, f); /* R */
+        fputc((v >> 8) & 0xFF, f);  /* G */
+        fputc(v & 0xFF, f);         /* B */
+    }
+    fclose(f);
+    fprintf(stderr, "wrote %s\n", path);
+}
+
+/* One keypad event into the queue the kbd indev reads. */
+static void send_key(uint32_t code)
+{
+    QueueHandle_t q = kbd_key_queue();
+    if (q) {
+        xQueueSend(q, &code, 0);
+    }
+}
+
+/* LVGL tick from the monotonic clock (ms). The device gets its tick from
+ * the LVGL adapter; nothing calls lv_tick_inc() in the sim. */
+static uint32_t sim_tick_cb(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+int main(int argc, char **argv)
+{
+    const char *png = NULL;
+    const char *prov_arg = NULL;
+    const char *type_arg = NULL;
+    const char *unlock_mode = NULL;
+    const char *hosts_arg = NULL;
+    bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
+    bool show_dd = false;
+    int seconds = 6;
+    static struct option opts[] = {
+        {"png",     required_argument, 0, 'p'},
+        {"seconds", required_argument, 0, 'S'},
+        {"prov",    required_argument, 0, 'v'},
+        {"type",    required_argument, 0, 't'},
+        {"unlock",  required_argument, 0, 'u'},
+        {"hosts",   required_argument, 0, 'e'},
+        {"paired",  no_argument,       0, 'd'},
+        {"wifi",    no_argument,       0, 'w'},
+        {"joined",  no_argument,       0, 'j'},
+        {"no-pair", no_argument,       0, 'n'},
+        {"sshkey",  no_argument,       0, 'k'},
+        {"dd",      no_argument,       0, 'D'},
+        {0, 0, 0, 0},
+    };
+    int o;
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:D", opts, NULL)) != -1) {
+        switch (o) {
+        case 'p': png = optarg; break;
+        case 'S': seconds = atoi(optarg); break;
+        case 'v': prov_arg = optarg; break;
+        case 't': type_arg = optarg; break;
+        case 'u': unlock_mode = optarg; break;
+        case 'e': hosts_arg = optarg; break;
+        case 'd': paired = true; break;
+        case 'w': wifi = true; break;
+        case 'j': joined = true; break;
+        case 'n': no_pair = true; break;
+        case 'k': sshkey = true; break;
+        case 'D': show_dd = true; break;
+        }
+    }
+
+    const char *prov_name = "", *prov_pw = "";
+    if (prov_arg) {
+        char *comma = strchr(prov_arg, ',');
+        if (comma) {
+            *comma = '\0';
+            prov_name = prov_arg;
+            prov_pw = comma + 1;
+        } else {
+            prov_name = prov_arg;
+        }
+    }
+    uistub_set_prov(prov_name, prov_pw, paired);
+    uistub_set_wifi(wifi);
+    uistub_set_ml_connected(joined);
+    uistub_set_pairing(!no_pair);
+
+    lv_init();
+    lv_tick_set_cb(sim_tick_cb);
+    g_fb = malloc((size_t)SCREEN_W * SCREEN_H * 4);
+    if (!g_fb) {
+        fprintf(stderr, "oom\n");
+        return 1;
+    }
+    g_disp = lv_display_create(SCREEN_W, SCREEN_H);
+    lv_display_set_color_format(g_disp, LV_COLOR_FORMAT_XRGB8888);
+    lv_display_set_buffers(g_disp, g_fb, NULL, (size_t)SCREEN_W * SCREEN_H * 4,
+                           LV_DISPLAY_RENDER_MODE_FULL);
+    lv_display_set_flush_cb(g_disp, flush_cb);
+
+    lv_obj_t *screen = lv_screen_active();
+    lv_obj_set_size(screen, SCREEN_W, SCREEN_H);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0x0a0a0a), 0);
+
+    ui_init();
+    fprintf(stderr, "prov active: %d\n", (int)ui_prov_active());
+    if (!ui_prov_active()) {
+        sshm_init(); /* main.c defers it while the wizard is up */
+        if (hosts_arg) {
+            /* Fake tailnet peers for the host-dropdown render. */
+            ssh_host_t hs[SSHM_MAX_HOSTS];
+            int hn = 0;
+            for (const char *p = hosts_arg; *p && hn < SSHM_MAX_HOSTS;) {
+                const char *comma = strchr(p, ',');
+                size_t len = comma ? (size_t)(comma - p) : strlen(p);
+                if (len > 0 && len < SSH_HOST_NAME_MAX) {
+                    snprintf(hs[hn].name, sizeof(hs[hn].name), "%.*s", (int)len, p);
+                    snprintf(hs[hn].addr, sizeof(hs[hn].addr), "100.64.0.%d", hn + 2);
+                    hs[hn].port = 22;
+                    snprintf(hs[hn].user, sizeof(hs[hn].user), "sim");
+                    hn++;
+                }
+                if (!comma) {
+                    break;
+                }
+                p = comma + 1;
+            }
+            sshm_set_hosts(hs, hn);
+        }
+    }
+
+    int64_t t0 = esp_timer_get_time();
+    bool type_sent = false, wifi_set = false, unlock_sent = false, sshkey_sent = false;
+    bool dd_sent = false;
+    for (;;) {
+        double el = (double)(esp_timer_get_time() - t0) / 1e6;
+        if (type_arg && !type_sent && el > 0.4) {
+            /* Type into page 1 (focus starts on the device-name field),
+             * comma = move to the next field, then click Next. */
+            type_sent = true;
+            for (const char *p = type_arg; *p; p++) {
+                if (*p == ',') {
+                    send_key(LV_KEY_NEXT);
+                } else {
+                    send_key((uint32_t)(unsigned char)*p);
+                }
+            }
+            send_key(LV_KEY_NEXT); /* -> password field */
+            send_key(LV_KEY_ENTER);
+        }
+        if (unlock_mode && !unlock_sent && el > 0.4) {
+            /* Act on the lock screen: type/wrong/empty + Enter, or type only. */
+            unlock_sent = true;
+            if (strcmp(unlock_mode, "type") == 0) {
+                for (const char *p = prov_password(); *p; p++) {
+                    send_key((uint32_t)(unsigned char)*p);
+                }
+            } else {
+                if (strcmp(unlock_mode, "correct") == 0) {
+                    for (const char *p = prov_password(); *p; p++) {
+                        send_key((uint32_t)(unsigned char)*p);
+                    }
+                } else if (strcmp(unlock_mode, "wrong") == 0) {
+                    send_key('x'); /* wrong on purpose */
+                }
+                send_key(LV_KEY_ENTER);
+            }
+        }
+        if (sshkey && !sshkey_sent && el > 1.0) {
+            /* Open the SSH public-key panel over the normal UI. */
+            sshkey_sent = true;
+            if (lvgl_display_lock(100)) {
+                ui_show_sshkey();
+                lvgl_display_unlock();
+            }
+        }
+        if (show_dd && !dd_sent && el > 1.0) {
+            /* Open the host dropdown over the normal UI. */
+            dd_sent = true;
+            if (lvgl_display_lock(100)) {
+                ui_show_host_dropdown();
+                lvgl_display_unlock();
+            }
+        }
+        if (wifi && !wifi_set && el > 1.5) {
+            wifi_set = true;
+            uistub_set_wifi(true); /* page 2 -> page 3 on the next poll */
+        }
+        if (el >= (double)seconds) {
+            break;
+        }
+        /* Mirror the device: the render loop holds the LVGL lock, ui_task
+         * mutations serialize against it. */
+        if (lvgl_display_lock(100)) {
+            lv_timer_handler();
+            lvgl_display_unlock();
+        }
+        usleep(5000);
+    }
+    if (lvgl_display_lock(100)) {
+        lv_refr_now(g_disp);
+        lvgl_display_unlock();
+    } /* force a synchronous refresh into g_fb */
+    if (png) {
+        dump_ppm(png);
+    }
+    fprintf(stderr, "prov store: name='%s' pw='%s'\n",
+            prov_device_name(), prov_password());
+    fprintf(stderr, "prov active: %d  lock active: %d\n",
+            (int)ui_prov_active(), (int)ui_lock_active());
+    return 0;
+}

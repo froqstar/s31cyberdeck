@@ -1,0 +1,280 @@
+/* UART keyboard decoder: HID boot reports → LVGL keys / terminal bytes.
+ *
+ * The RP2040 keyboard (../README.md §Keyboard) emits an 8-byte USB HID boot
+ * report on every matrix state change over UART (115200 8N1). This task
+ * re-frames the byte stream, diffs consecutive reports into press events and
+ * decodes them two ways:
+ *  - overlay mode (a UI dropdown/prompt is open): LVGL key codes for the
+ *    keypad indev → lv_group focus nav / textarea input.
+ *  - terminal mode: byte streams (printables, \r, \x7f, ESC sequences) fed to
+ *    the active tmux tab via the term callback.
+ */
+
+#include <string.h>
+
+#include "driver/uart.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "lvgl.h"
+
+#include "kbd.h"
+
+static const char *TAG = "kbd";
+
+/* HID Usage IDs (Keyboard & Keypad page 0x07; HID Usage Tables v1.21). */
+#define U_ESC        0x29
+#define U_BKSP       0x2A
+#define U_TAB        0x2B
+#define U_ENTER      0x28
+#define U_RIGHT      0x4F
+#define U_LEFT       0x50
+#define U_DOWN       0x51
+#define U_UP         0x52
+#define U_PGUP       0x4B
+#define U_PGDN       0x4E
+
+#define MOD_LCTRL 0x01
+#define MOD_LSHIFT 0x02
+#define MOD_LALT 0x04
+#define MOD_LGUI 0x08
+#define MOD_RCTRL 0x10
+#define MOD_RSHIFT 0x20
+#define MOD_RALT 0x40
+#define MOD_RGUI 0x80
+#define MOD_CTRL (MOD_LCTRL | MOD_RCTRL)
+#define MOD_SHIFT (MOD_LSHIFT | MOD_RSHIFT)
+#define MOD_ALT (MOD_LALT | MOD_RALT)
+
+typedef struct {
+    uint8_t usage;
+    char base;   /* unshifted ASCII */
+    char shift;  /* shifted ASCII (0 = same as base) */
+} keymap_t;
+
+/* Letters a-z: 0x04..0x1D. Digits/punct: 0x1E..0x38. */
+static const keymap_t KEYMAP[] = {
+    {0x04, 'a', 'A'}, {0x05, 'b', 'B'}, {0x06, 'c', 'C'}, {0x07, 'd', 'D'},
+    {0x08, 'e', 'E'}, {0x09, 'f', 'F'}, {0x0A, 'g', 'G'}, {0x0B, 'h', 'H'},
+    {0x0C, 'i', 'I'}, {0x0D, 'j', 'J'}, {0x0E, 'k', 'K'}, {0x0F, 'l', 'L'},
+    {0x10, 'm', 'M'}, {0x11, 'n', 'N'}, {0x12, 'o', 'O'}, {0x13, 'p', 'P'},
+    {0x14, 'q', 'Q'}, {0x15, 'r', 'R'}, {0x16, 's', 'S'}, {0x17, 't', 'T'},
+    {0x18, 'u', 'U'}, {0x19, 'v', 'V'}, {0x1A, 'w', 'W'}, {0x1B, 'x', 'X'},
+    {0x1C, 'y', 'Y'}, {0x1D, 'z', 'Z'},
+    {0x1E, '1', '!'}, {0x1F, '2', '@'}, {0x20, '3', '#'}, {0x21, '4', '$'},
+    {0x22, '5', '%'}, {0x23, '6', '^'}, {0x24, '7', '&'}, {0x25, '8', '*'},
+    {0x26, '9', '('}, {0x27, '0', ')'},
+    {0x2C, ' ', ' '},
+    {0x2D, '-', '_'}, {0x2E, '=', '+'}, {0x2F, '[', '{'}, {0x30, ']', '}'},
+    {0x31, '\\', '|'}, {0x33, ';', ':'}, {0x34, '\'', '"'}, {0x35, '`', '~'},
+    {0x36, ',', '<'}, {0x37, '.', '>'}, {0x38, '/', '?'},
+};
+
+static QueueHandle_t s_key_q;
+static kbd_term_cb_t s_term_cb;
+static kbd_scroll_cb_t s_scroll_cb;
+static volatile bool s_overlay = false;
+
+QueueHandle_t kbd_key_queue(void)
+{
+    return s_key_q;
+}
+
+void kbd_set_overlay_mode(bool overlay)
+{
+    s_overlay = overlay;
+}
+
+void kbd_set_term_cb(kbd_term_cb_t cb)
+{
+    s_term_cb = cb;
+}
+
+void kbd_set_scroll_cb(kbd_scroll_cb_t cb)
+{
+    s_scroll_cb = cb;
+}
+
+static const keymap_t *find_key(uint8_t usage)
+{
+    for (unsigned i = 0; i < sizeof(KEYMAP) / sizeof(KEYMAP[0]); i++) {
+        if (KEYMAP[i].usage == usage) {
+            return &KEYMAP[i];
+        }
+    }
+    return NULL;
+}
+
+/* Terminal-mode: one keycode press → byte stream. Returns bytes written. */
+static int decode_terminal(uint8_t usage, uint8_t mods, uint8_t *out, int outmax)
+{
+    const keymap_t *km = find_key(usage);
+    if (km) {
+        char c = (mods & MOD_SHIFT) && km->shift ? km->shift : km->base;
+        if (mods & MOD_CTRL) {
+            if (c >= 'a' && c <= 'z') {
+                if (outmax < 1) return 0;
+                out[0] = (uint8_t)(c - 'a' + 1);
+                return 1;
+            }
+            return 0; /* Ctrl + other: ignore */
+        }
+        if (mods & MOD_ALT) {
+            if (outmax < 2) return 0;
+            out[0] = 0x1b; /* Alt/Meta prefix (xterm style) */
+            out[1] = (uint8_t)c;
+            return 2;
+        }
+        if (mods & MOD_LGUI) {
+            return 0; /* Super: not a terminal key */
+        }
+        if (outmax < 1) return 0;
+        out[0] = (uint8_t)c;
+        return 1;
+    }
+    switch (usage) {
+    case U_ENTER: if (outmax >= 1) { out[0] = '\r'; return 1; } return 0;
+    case U_BKSP:  if (outmax >= 1) { out[0] = 0x7f; return 1; } return 0;
+    case U_TAB:   if (outmax >= 1) { out[0] = '\t'; return 1; } return 0;
+    case U_ESC:   if (outmax >= 1) { out[0] = 0x1b; return 1; } return 0;
+    case U_RIGHT: if (outmax >= 3) { memcpy(out, "\x1b[C", 3); return 3; } return 0;
+    case U_LEFT:  if (outmax >= 3) { memcpy(out, "\x1b[D", 3); return 3; } return 0;
+    case U_DOWN:  if (outmax >= 3) { memcpy(out, "\x1b[B", 3); return 3; } return 0;
+    case U_UP:    if (outmax >= 3) { memcpy(out, "\x1b[A", 3); return 3; } return 0;
+    case U_PGUP:  if (outmax >= 4) { memcpy(out, "\x1b[5~", 4); return 4; } return 0;
+    case U_PGDN:  if (outmax >= 4) { memcpy(out, "\x1b[6~", 4); return 4; } return 0;
+    default: return 0;
+    }
+}
+
+/* Overlay-mode: one keycode press → LVGL key code (0 = drop). */
+static uint32_t decode_overlay(uint8_t usage, uint8_t mods)
+{
+    if (mods & (MOD_CTRL | MOD_LGUI)) {
+        return 0; /* Ctrl/Super chords: not UI navigation */
+    }
+    const keymap_t *km = find_key(usage);
+    if (km) {
+        char c = (mods & MOD_SHIFT) && km->shift ? km->shift : km->base;
+        return (uint32_t)(uint8_t)c;
+    }
+    switch (usage) {
+    case U_ENTER: return LV_KEY_ENTER;
+    case U_ESC:   return LV_KEY_ESC;
+    case U_TAB:   return LV_KEY_NEXT;
+    case U_BKSP:  return LV_KEY_BACKSPACE;
+    case U_RIGHT:
+    case U_DOWN:  return LV_KEY_NEXT;
+    case U_LEFT:
+    case U_UP:    return LV_KEY_PREV;
+    default: return 0;
+    }
+}
+
+static void handle_report(const uint8_t r[8], const uint8_t prev[8])
+{
+    uint8_t mods = r[0];
+    for (int i = 2; i < 8; i++) {
+        uint8_t u = r[i];
+        if (u == 0 || prev[i] == u) {
+            continue; /* unused or unchanged */
+        }
+        if (s_overlay) {
+            uint32_t code = decode_overlay(u, mods);
+            if (code && s_key_q) {
+                xQueueSend(s_key_q, &code, 0);
+            }
+        } else {
+            /* Shift+arrows/PgUp/PgDn scroll the terminal scrollback instead of
+             * emitting the normal cursor/page sequence. */
+            int dir = 0, page = 0;
+            if ((mods & MOD_SHIFT) && s_scroll_cb) {
+                switch (u) {
+                case U_UP:   dir = -1; break;
+                case U_DOWN: dir = +1; break;
+                case U_PGUP: dir = -1; page = 1; break;
+                case U_PGDN: dir = +1; page = 1; break;
+                default: break;
+                }
+            }
+            if (dir != 0) {
+                s_scroll_cb(dir, page);
+            } else if (s_term_cb) {
+                uint8_t buf[4];
+                int n = decode_terminal(u, mods, buf, sizeof(buf));
+                if (n > 0) {
+                    s_term_cb(buf, n);
+                }
+            }
+        }
+    }
+}
+
+static void kbd_task(void *arg)
+{
+    uint8_t stream[256];
+    int stream_len = 0;
+    uint8_t prev[8] = {0};
+    bool have_prev = false;
+
+    while (1) {
+        uint8_t chunk[64];
+        int n = uart_read_bytes(CONFIG_CYBERDECK_KBD_UART_NUM, chunk, sizeof(chunk),
+                                pdMS_TO_TICKS(50));
+        if (n <= 0) {
+            continue;
+        }
+        for (int i = 0; i < n; i++) {
+            stream[stream_len++] = chunk[i];
+            /* Re-frame into 8-byte boot reports; resync on a bad reserved byte. */
+            while (stream_len >= 8) {
+                if (stream[1] == 0) {
+                    uint8_t r[8];
+                    memcpy(r, stream, 8);
+                    if (have_prev) {
+                        handle_report(r, prev);
+                    }
+                    memcpy(prev, r, 8);
+                    have_prev = true;
+                    memmove(stream, stream + 8, stream_len - 8);
+                    stream_len -= 8;
+                } else {
+                    memmove(stream, stream + 1, stream_len - 1);
+                    stream_len--;
+                }
+            }
+            if (stream_len > 200) { /* runaway: drop */
+                stream_len = 0;
+            }
+        }
+    }
+}
+
+void kbd_start(void)
+{
+    s_key_q = xQueueCreate(16, sizeof(uint32_t));
+
+#if CONFIG_CYBERDECK_KBD_UART_RX_GPIO < 0
+    ESP_LOGE(TAG, "keyboard UART RX GPIO not configured (CYBERDECK_KBD_UART_RX_GPIO); keyboard disabled");
+    return;
+#else
+    const uart_port_t port = (uart_port_t)CONFIG_CYBERDECK_KBD_UART_NUM;
+    uart_config_t cfg = {
+        .baud_rate = 115200,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+    };
+    if (uart_param_config(port, &cfg) != ESP_OK ||
+        uart_set_pin(port, UART_PIN_NO_CHANGE, CONFIG_CYBERDECK_KBD_UART_RX_GPIO,
+                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK ||
+        uart_driver_install(port, 2048, 0, 0, NULL, 0) != ESP_OK) {
+        ESP_LOGE(TAG, "UART %d init failed (RX GPIO %d)", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
+        return;
+    }
+    ESP_LOGI(TAG, "keyboard UART %d @115200, RX GPIO %d", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
+    xTaskCreate(kbd_task, "kbd", 4096, NULL, 4, NULL);
+#endif
+}

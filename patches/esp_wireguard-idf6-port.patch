@@ -1,0 +1,116 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f20b202..df49166 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -14,8 +14,15 @@ idf_component_register(
+     PRIV_INCLUDE_DIRS "src"
+     REQUIRES esp_netif lwip mbedtls)
+ 
+-if(${IDF_VERSION_MAJOR} STREQUAL 5)
++if(${IDF_VERSION_MAJOR} STREQUAL 5 OR ${IDF_VERSION_MAJOR} STREQUAL 6)
+     set_source_files_properties(src/crypto/refc/x25519.c
+         PROPERTIES COMPILE_FLAGS
+         -Wno-error=stringop-overread)
+ endif()
++
++# GCC 14+/15 (IDF 6 toolchain) flags intentional exact-size string
++# initializers (WireGuard protocol constants) as errors.
++if(${IDF_VERSION_MAJOR} STREQUAL 6)
++    target_compile_options(${COMPONENT_LIB} PRIVATE
++        -Wno-error=unterminated-string-initialization)
++endif()
+diff --git a/examples/demo/main/main.c b/examples/demo/main/main.c
+index 99ceb68..3193910 100644
+--- a/examples/demo/main/main.c
++++ b/examples/demo/main/main.c
+@@ -141,7 +141,7 @@ static esp_err_t wifi_init_tcpip_adaptor(void)
+     }
+ 
+     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA) );
+-    ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_config) );
++    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config) );
+     ESP_ERROR_CHECK(esp_wifi_start() );
+ 
+     ESP_LOGI(TAG, "wifi_init_sta finished.");
+@@ -223,7 +223,7 @@ static esp_err_t wifi_init_netif(void)
+         },
+     };
+     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA) );
+-    ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_config) );
++    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config) );
+     ESP_ERROR_CHECK(esp_wifi_start() );
+ 
+     /* Waiting until either the connection is established (WIFI_CONNECTED_BIT) or connection failed for the maximum
+diff --git a/src/wireguard-platform.c b/src/wireguard-platform.c
+index 91a829f..0a853b4 100644
+--- a/src/wireguard-platform.c
++++ b/src/wireguard-platform.c
+@@ -4,64 +4,22 @@
+ #include <time.h>
+ #include <inttypes.h>
+ #include <lwip/sys.h>
+-#include <mbedtls/entropy.h>
+-#include <mbedtls/ctr_drbg.h>
+ #include <esp_system.h>
+ #include <esp_err.h>
+ #include <esp_log.h>
+ 
+ #include "crypto.h"
+ 
+-#define ENTROPY_MINIMUM_REQUIRED_THRESHOLD	(134)
+-#define ENTROPY_FUNCTION_DATA	NULL
+-#define ENTROPY_CUSTOM_DATA		NULL
+-#define ENTROPY_CUSTOM_DATA_LENGTH (0)
+ #define TAG "wireguard-platform"
+ 
+-static struct mbedtls_ctr_drbg_context random_context;
+-static struct mbedtls_entropy_context entropy_context;
+-
+-static int entropy_hw_random_source( void *data, unsigned char *output, size_t len, size_t *olen ) {
+-	esp_fill_random(output, len);
+-	*olen = len;
+-	return 0;
+-}
+-
+ esp_err_t wireguard_platform_init() {
+-	int mbedtls_err;
+-	esp_err_t err;
+-
+-	mbedtls_entropy_init(&entropy_context);
+-	mbedtls_ctr_drbg_init(&random_context);
+-	mbedtls_err = mbedtls_entropy_add_source(
+-			&entropy_context,
+-			entropy_hw_random_source,
+-			ENTROPY_FUNCTION_DATA,
+-			ENTROPY_MINIMUM_REQUIRED_THRESHOLD,
+-			MBEDTLS_ENTROPY_SOURCE_STRONG);
+-	if (mbedtls_err != 0) {
+-		ESP_LOGE(TAG, "mbedtls_entropy_add_source: %i", mbedtls_err);
+-		err = ESP_FAIL;
+-		goto fail;
+-	}
+-	mbedtls_err = mbedtls_ctr_drbg_seed(
+-			&random_context,
+-			mbedtls_entropy_func,
+-			&entropy_context,
+-			ENTROPY_CUSTOM_DATA,
+-			ENTROPY_CUSTOM_DATA_LENGTH);
+-	if (mbedtls_err != 0) {
+-		ESP_LOGE(TAG, "mbedtls_ctr_drbg_seed: %i", mbedtls_err);
+-		err = ESP_FAIL;
+-		goto fail;
+-	}
+-	err = ESP_OK;
+-fail:
+-	return err;
++	// IDF 6 / mbedTLS v4 dropped entropy + ctr_drbg; use the ESP32
++	// hardware RNG directly (stronger source than the old DRBG wrapper).
++	return ESP_OK;
+ }
+ 
+ void wireguard_random_bytes(void *bytes, size_t size) {
+-	mbedtls_ctr_drbg_random(&random_context, bytes, size);
++	esp_fill_random(bytes, size);
+ }
+ 
+ uint32_t wireguard_sys_now() {

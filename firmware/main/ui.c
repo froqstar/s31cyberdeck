@@ -1,0 +1,1887 @@
+/* Cyberdeck UI: port of ../sim/main.c to the firmware.
+ *
+ * Differences vs the sim: embedded bitmap fonts instead of tiny_ttf, real
+ * term_t widgets instead of label mocks, sshmgr events instead of fake tmux
+ * lists, net.c WiFi instead of fake networks. All mutations happen either in
+ * LVGL callbacks (adapter task) or in ui_task under the display lock.
+ */
+
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "lvgl.h"
+#include "microlink.h"
+
+#include "display.h"
+#include "kbd.h"
+#include "ml.h"
+#include "net.h"
+#include "prov.h"
+#include "sshkey.h"
+#include "sshmgr.h"
+#include "term.h"
+
+extern const lv_font_t font_spleen16;
+extern const lv_font_t font_spleen12;
+extern const lv_font_t font_mdi;
+
+#define HOR 1024
+#define VER 600
+#define TOPBAR_H 32
+#define TABBAR_H 40
+#define TAB_CAP 6 /* per pane; plus button hidden when reached */
+#define MAX_TABS (2 * TAB_CAP)
+#define SSHKEY_LINE_MAX 256 /* ed25519 authorized_keys line (~90 chars) */
+
+/* ---- theme: dark grey, white font, neon-green highlights ---- */
+#define C_BG     lv_color_hex(0x24262a)
+#define C_PANEL  lv_color_hex(0x2e3238)
+#define C_BTN    lv_color_hex(0x3a4046)
+#define C_TERM   lv_color_hex(0x101214)
+#define C_FG     lv_color_hex(0xffffff)
+#define C_ACCENT lv_color_hex(0x39ff14)
+#define C_ON_ACC lv_color_hex(0x0c140a)
+
+/* Material Design Icons (Apache 2.0, Pictogrammers); plane 15 → 4-byte UTF-8 */
+#define MDI_PLUS         0xF0415
+#define MDI_ARROW_LEFT   0xF004D
+#define MDI_ARROW_RIGHT  0xF0054
+#define MDI_VIEW_SPLIT_V 0xF0BCC
+#define MDI_WIFI_1       0xF091F
+#define MDI_WIFI_2       0xF0922
+#define MDI_WIFI_3       0xF0925
+#define MDI_WIFI_4       0xF0928
+#define MDI_MINUS        0xF0374
+#define MDI_KEY          0xF0306
+
+/* ---- state ---- */
+typedef struct {
+    int host; /* index into the runtime host list (tailnet peers) */
+    int tid;  /* stable id passed to sshmgr */
+    char sess[SSHM_SESS_LEN];
+    int pane;
+    term_t *term;
+} tab_t;
+
+static tab_t tabs[MAX_TABS];
+static int n_tabs = 0;
+static int active_tab[2] = {-1, -1}; /* tab index per pane, -1 = none */
+static bool split_mode = false;
+static int cur_pane = 0;
+static int next_tid = 1;
+
+static lv_obj_t *root, *topbar, *content;
+static lv_obj_t *pane[2], *termbox[2], *bar[2], *pane_line[2];
+static lv_group_t *grp;
+static lv_obj_t *ssid_lbl = NULL, *wifi_icon_lbl = NULL, *volt_lbl = NULL;
+
+/* dropdown state */
+typedef enum { DD_HOSTS, DD_AWAIT, DD_SESS } dd_state_t;
+static lv_obj_t *dd_win = NULL;
+static dd_state_t dd_state = DD_HOSTS;
+static int dd_hi = 0, dd_pane = 0;
+static char s_sessions[SSHM_SESS_MAX][SSHM_SESS_LEN];
+static int s_n_sessions = 0;
+
+/* prompt state */
+static lv_obj_t *prompt_win = NULL, *prompt_area = NULL;
+static int prompt_hi = 0, prompt_pane = 0;
+
+/* wifi state */
+static lv_obj_t *wifi_win = NULL, *wifi_list = NULL;
+static lv_obj_t *wifi_pwd_win = NULL, *wifi_pwd_area = NULL;
+static int wifi_pwd_i = -1;
+static char wifi_pwd_ssid[33] = "";
+#define WIFI_SCAN_MAX 12
+static char s_scan_ssids[WIFI_SCAN_MAX][33];
+static bool s_scan_known[WIFI_SCAN_MAX];
+static int s_scan_n = 0;
+
+/* error dialog */
+static lv_obj_t *err_win = NULL;
+
+/* ssh public key panel */
+static lv_obj_t *sshkey_win = NULL;
+
+static void utf8_of(uint32_t cp, char *out)
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        out[1] = 0;
+    } else if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        out[2] = 0;
+    } else if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        out[3] = 0;
+    } else { /* MDI codepoints live in plane 15 (U+F0000+) → 4-byte UTF-8 */
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        out[4] = 0;
+    }
+}
+
+static lv_font_t *ui_font(void)
+{
+    return (lv_font_t *)&font_spleen16;
+}
+static lv_font_t *icons_font(void)
+{
+    return (lv_font_t *)&font_mdi;
+}
+static lv_font_t *term_font(int p)
+{
+    return (split_mode) ? (lv_font_t *)&font_spleen12 : ui_font();
+}
+
+static void term_grid(int p, int *cols, int *rows)
+{
+    const lv_font_t *f = term_font(p);
+    lv_font_glyph_dsc_t d;
+    lv_font_get_glyph_dsc(f, &d, 'M', 'M');
+    *cols = (split_mode ? HOR / 2 : HOR) / (d.adv_w > 0 ? d.adv_w : 8);
+    *rows = (VER - TOPBAR_H - TABBAR_H) / lv_font_get_line_height(f);
+}
+
+/* ---- widget helpers (flat: square corners, no shadows) ---- */
+
+static void flat(lv_obj_t *o)
+{
+    lv_obj_set_style_radius(o, 0, 0);
+    lv_obj_set_style_shadow_width(o, 0, 0);
+}
+
+static lv_obj_t *mk_label(lv_obj_t *parent, const char *s)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    lv_label_set_text(l, s);
+    lv_obj_set_style_text_color(l, C_FG, 0);
+    lv_obj_set_style_text_font(l, ui_font(), 0);
+    return l;
+}
+
+static lv_obj_t *mk_btn(lv_obj_t *parent, const char *s, lv_color_t bg, lv_color_t fg,
+                        lv_event_cb_t cb, void *data)
+{
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_set_style_bg_color(b, bg, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(b, fg, 0);
+    flat(b);
+    lv_obj_t *l = mk_label(b, s);
+    lv_obj_set_style_text_color(l, fg, 0);
+    lv_obj_center(l);
+    if (cb) {
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, data);
+    }
+    if (grp) {
+        lv_group_add_obj(grp, b);
+    }
+    return b;
+}
+
+static lv_obj_t *mk_icon_btn(lv_obj_t *parent, uint32_t cp, lv_color_t bg, lv_color_t fg,
+                             lv_event_cb_t cb, void *data, int pad)
+{
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_set_style_bg_color(b, bg, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(b, pad, 0);
+    flat(b);
+    char txt[8];
+    utf8_of(cp, txt);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, fg, 0);
+    lv_obj_set_style_text_font(l, icons_font(), 0);
+    lv_obj_center(l);
+    if (cb) {
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, data);
+    }
+    if (grp) {
+        lv_group_add_obj(grp, b);
+    }
+    return b;
+}
+
+static void style_list(lv_obj_t *list)
+{
+    lv_obj_set_style_bg_color(list, C_PANEL, 0);
+    lv_obj_set_style_bg_opa(list, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(list, 0, 0);
+    flat(list);
+}
+
+static lv_obj_t *style_row(lv_obj_t *row)
+{
+    lv_obj_set_style_bg_color(row, C_PANEL, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(row, C_FG, 0);
+    flat(row);
+    return row;
+}
+
+/* floating panel (dropdown/prompt container) */
+static lv_obj_t *make_panel(int w, int h)
+{
+    lv_obj_t *p = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(p, w, h);
+    lv_obj_center(p);
+    lv_obj_set_style_bg_color(p, C_PANEL, 0);
+    flat(p);
+    lv_obj_set_style_border_width(p, 1, 0);
+    lv_obj_set_style_border_color(p, C_ACCENT, 0);
+    return p;
+}
+
+static uint32_t wifi_cp(void)
+{
+    int rssi = net_current_rssi();
+    if (rssi == INT_MIN) {
+        return MDI_WIFI_1;
+    }
+    if (rssi >= -55) return MDI_WIFI_4;
+    if (rssi >= -65) return MDI_WIFI_3;
+    if (rssi >= -75) return MDI_WIFI_2;
+    return MDI_WIFI_1;
+}
+
+/* ---- forward declarations ---- */
+static void rebuild_bar(int p);
+static void show_term(int p);
+static void update_active_pane(void);
+static void open_host_dropdown(int p);
+static void open_tmux_dropdown(int hi, int p);
+static void open_prompt(int hi, int p);
+static void open_wifi_dialog(void);
+static void rebuild_wifi_list(void);
+static void open_wifi_pwd(int i, const char *ssid);
+static void show_error(const char *msg);
+static void add_tab(int hi, const char *session, int p);
+static void close_tab(int idx);
+static int find_tab_by_tid(int host, int tid);
+static void set_overlay(bool on);
+static void dd_back_cb(lv_event_t *e);
+
+/* ---- tab bar ---- */
+
+static void plus_click_cb(lv_event_t *e)
+{
+    cur_pane = (int)(intptr_t)lv_event_get_user_data(e);
+    update_active_pane();
+    open_host_dropdown(cur_pane);
+}
+
+static void tab_click_cb(lv_event_t *e)
+{
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || idx >= n_tabs) {
+        return;
+    }
+    int p = tabs[idx].pane;
+    if (active_tab[p] == idx) {
+        /* close tab: drop it (last tab of a host would drop the SSH conn) */
+        close_tab(idx);
+    } else {
+        cur_pane = p;
+        active_tab[p] = idx;
+        rebuild_bar(p);
+        show_term(p);
+        update_active_pane();
+    }
+}
+
+static void rebuild_bar(int p)
+{
+    lv_obj_clean(bar[p]);
+    int count = 0;
+    for (int i = 0; i < n_tabs; i++) {
+        if (tabs[i].pane != p) {
+            continue;
+        }
+        const ssh_host_t *hc = sshm_host_get(tabs[i].host);
+        char t[96]; /* name(63) + ':' + sess(23) + NUL = 88 max */
+        snprintf(t, sizeof(t), "%s:%s", hc ? hc->name : "?", tabs[i].sess);
+        bool act = (active_tab[p] == i);
+        mk_btn(bar[p], t, act ? C_ACCENT : C_BTN, act ? C_ON_ACC : C_FG,
+               tab_click_cb, (void *)(intptr_t)i);
+        count++;
+    }
+    if (count < TAB_CAP) { /* plus hidden when bar is full */
+        lv_obj_t *plus =
+            mk_icon_btn(bar[p], MDI_PLUS, C_BTN, C_FG, plus_click_cb, (void *)(intptr_t)p, 4);
+        lv_obj_set_style_bg_opa(plus, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_align(plus, LV_ALIGN_CENTER, 0);
+    }
+}
+
+static void show_term(int p)
+{
+    for (int i = 0; i < n_tabs; i++) {
+        if (tabs[i].pane != p || !tabs[i].term) {
+            continue;
+        }
+        if (active_tab[p] == i) {
+            lv_obj_clear_flag(term_obj(tabs[i].term), LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(term_obj(tabs[i].term), LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+static void close_tab(int idx)
+{
+    if (idx < 0 || idx >= n_tabs) {
+        return;
+    }
+    sshm_close_tab(tabs[idx].host, tabs[idx].tid);
+    if (tabs[idx].term) {
+        term_destroy(tabs[idx].term);
+        tabs[idx].term = NULL;
+    }
+    memmove(&tabs[idx], &tabs[idx + 1], (n_tabs - idx - 1) * sizeof(tab_t));
+    n_tabs--;
+    for (int q = 0; q < 2; q++) {
+        if (active_tab[q] == idx) {
+            active_tab[q] = -1;
+        } else if (active_tab[q] > idx) {
+            active_tab[q]--;
+        }
+    }
+    rebuild_bar(0);
+    rebuild_bar(1);
+    show_term(0);
+    show_term(1);
+    update_active_pane();
+}
+
+static int find_tab_by_tid(int host, int tid)
+{
+    for (int i = 0; i < n_tabs; i++) {
+        if (tabs[i].host == host && tabs[i].tid == tid) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void add_tab(int hi, const char *session, int p)
+{
+    /* one tab per tmux session: if already open, activate it instead */
+    for (int i = 0; i < n_tabs; i++) {
+        const ssh_host_t *hc = sshm_host_get(hi);
+        if (tabs[i].pane == p && tabs[i].host == hi && hc &&
+            strcmp(tabs[i].sess, session) == 0) {
+            cur_pane = p;
+            active_tab[p] = i;
+            rebuild_bar(p);
+            show_term(p);
+            update_active_pane();
+            return;
+        }
+    }
+    if (n_tabs >= MAX_TABS) {
+        return;
+    }
+    tabs[n_tabs].host = hi;
+    tabs[n_tabs].tid = next_tid++;
+    tabs[n_tabs].pane = p;
+    tabs[n_tabs].term = NULL;
+    snprintf(tabs[n_tabs].sess, sizeof(tabs[n_tabs].sess), "%s", session);
+    int cols, rows;
+    term_grid(p, &cols, &rows);
+    tabs[n_tabs].term = term_create(termbox[p], cols, rows, term_font(p));
+    cur_pane = p;
+    active_tab[p] = n_tabs;
+    n_tabs++;
+    rebuild_bar(p);
+    show_term(p);
+    update_active_pane();
+    sshm_open_tab(hi, tabs[n_tabs - 1].tid, session, cols, rows);
+}
+
+/* ---- split / active pane ---- */
+
+static void update_active_pane(void)
+{
+    for (int q = 0; q < 2; q++) {
+        lv_obj_set_style_bg_color(pane_line[q],
+                                  (split_mode && q == cur_pane) ? C_ACCENT : C_TERM, 0);
+    }
+}
+
+static void split_toggle_cb(lv_event_t *e)
+{
+    split_mode = !split_mode;
+    if (!split_mode) {
+        for (int i = 0; i < n_tabs; i++) {
+            tabs[i].pane = 0;
+        }
+    }
+    active_tab[1] = -1;
+    if (split_mode) {
+        lv_obj_clear_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
+    }
+    int cols, rows;
+    for (int i = 0; i < n_tabs; i++) {
+        term_grid(tabs[i].pane, &cols, &rows);
+        if (!split_mode) {
+            lv_obj_set_parent(term_obj(tabs[i].term), termbox[0]);
+        }
+        term_set_grid(tabs[i].term, cols, rows, term_font(tabs[i].pane));
+        sshm_resize_tab(tabs[i].host, tabs[i].tid, cols, rows);
+    }
+    rebuild_bar(0);
+    rebuild_bar(1);
+    show_term(0);
+    show_term(1);
+    update_active_pane();
+}
+
+static void move_tab(int dir)
+{
+    int p = cur_pane;
+    int act = active_tab[p];
+    if (act < 0) {
+        return;
+    }
+    int pos = -1, cnt = 0;
+    for (int i = 0; i < n_tabs; i++) {
+        if (tabs[i].pane != p) {
+            continue;
+        }
+        if (i == act) {
+            pos = cnt;
+        }
+        cnt++;
+    }
+    int to_other = ((dir < 0 && pos == 0) || (dir > 0 && pos == cnt - 1));
+    if (!to_other) {
+        tab_t tmp = tabs[act + dir];
+        tabs[act + dir] = tabs[act];
+        tabs[act] = tmp;
+        active_tab[p] = act + dir;
+        rebuild_bar(p);
+        return;
+    }
+    if (!split_mode) {
+        return; /* no other view */
+    }
+    tab_t t = tabs[act];
+    memmove(&tabs[act], &tabs[act + 1], (n_tabs - act - 1) * sizeof(tab_t));
+    n_tabs--;
+    t.pane = 1 - p;
+    tabs[n_tabs++] = t;
+    int cols, rows;
+    term_grid(1 - p, &cols, &rows);
+    lv_obj_set_parent(term_obj(t.term), termbox[1 - p]);
+    term_set_grid(t.term, cols, rows, term_font(1 - p));
+    sshm_resize_tab(t.host, t.tid, cols, rows);
+    active_tab[p] = -1;
+    active_tab[1 - p] = n_tabs - 1;
+    cur_pane = 1 - p;
+    rebuild_bar(0);
+    rebuild_bar(1);
+    show_term(0);
+    show_term(1);
+    update_active_pane();
+}
+
+static void arrow_left_cb(lv_event_t *e)
+{
+    move_tab(-1);
+}
+static void arrow_right_cb(lv_event_t *e)
+{
+    move_tab(+1);
+}
+
+/* ---- overlay mode helper ---- */
+static void set_overlay(bool on)
+{
+    kbd_set_overlay_mode(on);
+}
+
+/* ---- dropdowns ---- */
+
+static void close_dd(void)
+{
+    if (dd_win) {
+        lv_obj_del(dd_win);
+        dd_win = NULL;
+    }
+    dd_state = DD_HOSTS;
+    set_overlay(false);
+}
+
+static void dd_row_host_cb(lv_event_t *e)
+{
+    int hi = (int)(intptr_t)lv_event_get_user_data(e);
+    dd_hi = hi;
+    dd_state = DD_AWAIT;
+    /* replace the list with a "connecting ..." state; sshmgr pushes SESSIONS */
+    lv_obj_clean(dd_win);
+    lv_obj_set_flex_flow(dd_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(dd_win, 8, 0);
+    lv_obj_t *hdr = lv_obj_create(dd_win);
+    lv_obj_set_width(hdr, LV_PCT(100));
+    lv_obj_set_height(hdr, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hdr, 0, 0);
+    lv_obj_set_style_pad_all(hdr, 0, 0);
+    lv_obj_t *back = mk_icon_btn(hdr, MDI_ARROW_LEFT, C_BTN, C_FG, dd_back_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
+    const ssh_host_t *hc = sshm_host_get(hi);
+    mk_label(hdr, hc ? hc->name : "?");
+    lv_obj_t *status = lv_obj_create(dd_win);
+    lv_obj_set_width(status, LV_PCT(100));
+    lv_obj_set_height(status, 60);
+    lv_obj_set_style_bg_opa(status, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(status, 0, 0);
+    lv_obj_set_style_pad_all(status, 0, 0);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "connecting to %s ...", hc ? hc->name : "?");
+    lv_obj_t *l = mk_label(status, msg);
+    lv_obj_center(l);
+    sshm_list_sessions(hi);
+}
+
+static void dd_back_cb(lv_event_t *e)
+{
+    close_dd();
+    open_host_dropdown(dd_pane);
+}
+
+static void dd_row_sess_cb(lv_event_t *e)
+{
+    int si = (int)(intptr_t)lv_event_get_user_data(e);
+    if (si < 0 || si >= s_n_sessions) {
+        return;
+    }
+    close_dd();
+    add_tab(dd_hi, s_sessions[si], dd_pane);
+}
+
+static void dd_plug_cb(lv_event_t *e)
+{
+    close_dd();
+    open_prompt(dd_hi, dd_pane);
+}
+
+static void open_host_dropdown(int p)
+{
+    dd_pane = p;
+    dd_state = DD_HOSTS;
+    dd_win = make_panel(320, 320);
+    int n = sshm_host_count();
+    if (n == 0) {
+        /* No tailnet peers yet: hint instead of an empty list (plan B4). */
+        lv_obj_t *l1 = mk_label(dd_win, "no tailnet peers yet");
+        lv_obj_t *l2 = mk_label(dd_win, "join tailnet, then reopen");
+        lv_obj_align(l1, LV_ALIGN_CENTER, 0, -14);
+        lv_obj_align(l2, LV_ALIGN_CENTER, 0, 10);
+        set_overlay(true);
+        return;
+    }
+    lv_obj_t *list = lv_list_create(dd_win);
+    lv_obj_set_size(list, LV_PCT(100), LV_PCT(100));
+    style_list(list);
+    lv_obj_t *first = NULL;
+    for (int i = 0; i < n; i++) {
+        const ssh_host_t *hc = sshm_host_get(i);
+        lv_obj_t *row = style_row(lv_list_add_btn(list, NULL, hc ? hc->name : "?"));
+        lv_obj_add_event_cb(row, dd_row_host_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (!first) {
+            first = row;
+        }
+    }
+    set_overlay(true);
+    if (first && grp) {
+        lv_group_focus_obj(first);
+    }
+}
+
+void ui_show_host_dropdown(void)
+{
+    if (dd_win) {
+        return; /* dropdown already open */
+    }
+    open_host_dropdown(0);
+}
+
+static void open_tmux_dropdown(int hi, int p)
+{
+    dd_hi = hi;
+    dd_pane = p;
+    dd_state = DD_SESS;
+    if (dd_win) {
+        lv_obj_del(dd_win);
+    }
+    dd_win = make_panel(320, 320);
+    lv_obj_set_flex_flow(dd_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(dd_win, 8, 0);
+    /* header row: back arrow (→ host picker) + selected host label */
+    lv_obj_t *hdr = lv_obj_create(dd_win);
+    lv_obj_set_width(hdr, LV_PCT(100));
+    lv_obj_set_height(hdr, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hdr, 0, 0);
+    lv_obj_set_style_pad_all(hdr, 0, 0);
+    lv_obj_t *back = mk_icon_btn(hdr, MDI_ARROW_LEFT, C_BTN, C_FG, dd_back_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
+    const ssh_host_t *hc = sshm_host_get(hi);
+    lv_obj_t *hdr_lbl = mk_label(hdr, hc ? hc->name : "?");
+    lv_obj_set_flex_grow(hdr_lbl, 1);
+    lv_obj_set_style_align(hdr_lbl, LV_ALIGN_LEFT_MID, 0);
+    lv_obj_t *list = lv_list_create(dd_win);
+    lv_obj_set_width(list, LV_PCT(100));
+    lv_obj_set_flex_grow(list, 1);
+    style_list(list);
+    if (s_n_sessions == 0) {
+        style_row(lv_list_add_btn(list, NULL, "(no tmux sessions)"));
+    }
+    lv_obj_t *first = NULL;
+    for (int i = 0; i < s_n_sessions; i++) {
+        lv_obj_t *row = style_row(lv_list_add_btn(list, NULL, s_sessions[i]));
+        lv_obj_add_event_cb(row, dd_row_sess_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (!first) {
+            first = row;
+        }
+    }
+    lv_obj_t *plug = mk_btn(dd_win, "new tmux session", C_BTN, C_ACCENT, dd_plug_cb, NULL);
+    lv_obj_set_width(plug, LV_PCT(100));
+    lv_obj_set_height(plug, 40);
+    set_overlay(true);
+    if (first && grp) {
+        lv_group_focus_obj(first);
+    }
+}
+
+/* ---- new-session name prompt ---- */
+
+static void sanitize_name(char *s)
+{
+    for (char *p = s; *p; p++) {
+        char c = *p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-')) {
+            *p = '_';
+        }
+    }
+}
+
+static void create_session_cb(lv_event_t *e)
+{
+    /* copy BEFORE deleting: get_text points into the textarea's buffer */
+    char name_buf[32];
+    lv_snprintf(name_buf, sizeof(name_buf), "%s", lv_textarea_get_text(prompt_area));
+    sanitize_name(name_buf);
+    if (name_buf[0] == '\0') {
+        return;
+    }
+    int hi = prompt_hi, p = prompt_pane;
+    lv_obj_del(prompt_win);
+    prompt_win = NULL;
+    prompt_area = NULL;
+    set_overlay(false);
+    add_tab(hi, name_buf, p);
+}
+
+static void cancel_session_cb(lv_event_t *e)
+{
+    if (prompt_win) {
+        lv_obj_del(prompt_win);
+        prompt_win = NULL;
+        prompt_area = NULL;
+    }
+    set_overlay(false);
+}
+
+static void open_prompt(int hi, int p)
+{
+    prompt_hi = hi;
+    prompt_pane = p;
+    prompt_win = make_panel(380, 170);
+    lv_obj_set_flex_flow(prompt_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(prompt_win, 8, 0);
+    lv_obj_t *lbl = mk_label(prompt_win, "New tmux session name:");
+    lv_obj_set_width(lbl, LV_PCT(100));
+    prompt_area = lv_textarea_create(prompt_win);
+    lv_textarea_set_one_line(prompt_area, true);
+    lv_obj_set_width(prompt_area, LV_PCT(100));
+    lv_obj_set_height(prompt_area, 40);
+    lv_obj_set_style_bg_color(prompt_area, C_TERM, 0);
+    lv_obj_set_style_bg_opa(prompt_area, LV_OPA_COVER, 0);
+    flat(prompt_area);
+    lv_obj_set_style_text_color(prompt_area, C_FG, 0);
+    lv_obj_set_style_text_font(prompt_area, ui_font(), 0);
+    if (grp) {
+        lv_group_add_obj(grp, prompt_area);
+        lv_group_focus_obj(prompt_area);
+    }
+    lv_obj_t *spacer = lv_obj_create(prompt_win); /* pin button row to bottom */
+    lv_obj_set_flex_grow(spacer, 1);
+    lv_obj_set_style_bg_opa(spacer, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(spacer, 0, 0);
+    lv_obj_set_style_pad_all(spacer, 0, 0);
+    lv_obj_t *row = lv_obj_create(prompt_win);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, 44);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_t *ok = mk_btn(row, "Create", C_BTN, C_ACCENT, create_session_cb, NULL);
+    lv_obj_t *no = mk_btn(row, "Cancel", C_BTN, C_FG, cancel_session_cb, NULL);
+    lv_obj_set_flex_grow(ok, 1);
+    lv_obj_set_flex_grow(no, 1);
+    set_overlay(true);
+}
+
+/* ---- error dialog ---- */
+
+static void err_ok_cb(lv_event_t *e)
+{
+    if (err_win) {
+        lv_obj_del(err_win);
+        err_win = NULL;
+    }
+    set_overlay(false);
+}
+
+static void show_error(const char *msg)
+{
+    if (err_win) {
+        lv_obj_del(err_win);
+    }
+    err_win = make_panel(420, 160);
+    lv_obj_set_flex_flow(err_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(err_win, 8, 0);
+    lv_obj_t *l = mk_label(err_win, msg);
+    lv_obj_set_width(l, LV_PCT(100));
+    lv_obj_center(l);
+    lv_obj_t *spacer = lv_obj_create(err_win);
+    lv_obj_set_flex_grow(spacer, 1);
+    lv_obj_set_style_bg_opa(spacer, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(spacer, 0, 0);
+    lv_obj_set_style_pad_all(spacer, 0, 0);
+    lv_obj_t *ok = mk_btn(err_win, "OK", C_BTN, C_ACCENT, err_ok_cb, NULL);
+    lv_obj_set_width(ok, LV_PCT(100));
+    lv_obj_set_height(ok, 40);
+    set_overlay(true);
+}
+
+/* ---- first-boot provisioning wizard ----
+ * Fullscreen, 3 pages: identity (device name + password, cleartext fields),
+ * WiFi (ssid + password), tailnet pairing (QR of MicroLink's interactive
+ * login). Shown while ANY of {device name, password, tailnet pairing} is
+ * missing from NVS; fields are pre-filled from the store (restored on every
+ * boot). The screen can only be dismissed once the tailnet has been joined —
+ * then "paired" is written and later boots skip the wizard. SSH manager +
+ * MicroLink stay deferred until then (MicroLink needs the provisioned
+ * device name, so it inits when the wizard reaches page 3). */
+#define PROV_FIELD_W        640
+#define PROV_QR_AREA        380
+#define PROV_WIFI_TIMEOUT_S 30
+
+enum { PROV_IDENTITY = 1, PROV_WIFI, PROV_TAILNET };
+
+static bool s_prov_active = false;
+static int s_prov_page = 0;
+static lv_obj_t *s_prov_win = NULL;
+static lv_group_t *s_prov_grp = NULL;
+static lv_obj_t *prov_name_in = NULL, *prov_pw_in = NULL;
+static lv_obj_t *prov_ssid_in = NULL, *prov_wpw_in = NULL;
+static lv_obj_t *prov_err_lbl = NULL;
+static lv_obj_t *prov_status_lbl = NULL; /* container */
+static lv_obj_t *prov_status_txt = NULL; /* label inside the container */
+static lv_obj_t *prov_qr_area = NULL;
+static lv_obj_t *prov_qr = NULL;
+static char s_prov_qr_url[MICROLINK_AUTH_URL_MAX] = "";
+static int64_t prov_wifi_t0 = 0;
+static bool prov_wifi_tried = false;
+static lv_indev_t *s_indev = NULL;
+
+bool ui_prov_active(void)
+{
+    return s_prov_active;
+}
+
+/* wizard-local widget helpers — buttons live in the wizard's own group so
+ * the keypad indev can never focus widgets hidden behind the overlay */
+static lv_obj_t *prov_label(lv_obj_t *parent, const char *text, lv_color_t col)
+{
+    lv_obj_t *l = mk_label(parent, text);
+    lv_obj_set_width(l, PROV_FIELD_W);
+    lv_obj_set_style_text_color(l, col, 0);
+    return l;
+}
+
+static lv_obj_t *prov_field(lv_obj_t *parent, const char *pre)
+{
+    lv_obj_t *ta = lv_textarea_create(parent);
+    lv_textarea_set_one_line(ta, true);
+    lv_textarea_set_text(ta, (pre && *pre) ? pre : "");
+    lv_obj_set_size(ta, PROV_FIELD_W, 48);
+    lv_obj_set_style_bg_color(ta, C_TERM, 0);
+    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(ta, C_FG, 0);
+    lv_obj_set_style_text_font(ta, ui_font(), 0);
+    flat(ta);
+    if (s_prov_grp) {
+        lv_group_add_obj(s_prov_grp, ta);
+    }
+    return ta;
+}
+
+static lv_obj_t *prov_btn(lv_obj_t *parent, const char *text, lv_color_t fg,
+                          lv_event_cb_t cb, void *data)
+{
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_set_style_bg_color(b, C_BTN, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(b, fg, 0);
+    flat(b);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, text);
+    lv_obj_set_style_text_color(l, fg, 0);
+    lv_obj_set_style_text_font(l, ui_font(), 0);
+    lv_obj_center(l);
+    lv_obj_set_size(b, 200, 44);
+    if (cb) {
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, data);
+    }
+    if (s_prov_grp) {
+        lv_group_add_obj(s_prov_grp, b);
+    }
+    return b;
+}
+
+static lv_obj_t *prov_spacer(lv_obj_t *parent)
+{
+    lv_obj_t *sp = lv_obj_create(parent);
+    lv_obj_set_flex_grow(sp, 1);
+    lv_obj_set_style_bg_opa(sp, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(sp, 0, 0);
+    lv_obj_set_style_pad_all(sp, 0, 0);
+    return sp;
+}
+
+static lv_obj_t *prov_row(lv_obj_t *parent)
+{
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, 44);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_set_style_pad_column(row, 16, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    return row;
+}
+
+static void prov_layout(lv_obj_t *win, const char *title)
+{
+    lv_obj_set_flex_flow(win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(win, 24, 0);
+    lv_obj_set_style_pad_row(win, 12, 0);
+    lv_obj_set_flex_align(win, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *t = prov_label(win, title, C_FG);
+    lv_obj_set_width(t, LV_PCT(100));
+}
+
+static void prov_show_err(const char *msg)
+{
+    if (!prov_err_lbl) {
+        return;
+    }
+    lv_obj_t *l = lv_obj_get_child(prov_err_lbl, 0);
+    if (l) {
+        lv_label_set_text(l, msg);
+    }
+    lv_obj_clear_flag(prov_err_lbl, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void prov_goto(int page);
+static void prov_close(void);
+
+/* ---- page 1: device identity ---- */
+static void prov_identity_next_cb(lv_event_t *e)
+{
+    char name[PROV_NAME_MAX + 1];
+    char pw[PROV_PW_MAX + 1];
+    lv_snprintf(name, sizeof(name), "%s", lv_textarea_get_text(prov_name_in));
+    lv_snprintf(pw, sizeof(pw), "%s", lv_textarea_get_text(prov_pw_in));
+    fprintf(stderr, "[dbg] next_cb name=[%s] pw=[%s]\n", name, pw);
+    if (!name[0] || !pw[0]) {
+        prov_show_err("both fields are required");
+        return;
+    }
+    prov_set_device_name(name);
+    prov_set_password(pw);
+    prov_goto(PROV_WIFI);
+}
+
+static void prov_build_identity(void)
+{
+    lv_obj_t *win = s_prov_win;
+    prov_layout(win, "cyberdeck setup   1/3   device");
+    prov_label(win, "device name", C_FG);
+    prov_name_in = prov_field(win, prov_device_name());
+    prov_label(win, "password", C_FG);
+    /* cleartext on purpose (user decision 2026-12-10) — no masking */
+    prov_pw_in = prov_field(win, prov_password());
+    prov_label(win,
+               "stored on the device (NVS); the password is kept for later logins",
+               lv_color_hex(0x9aa0a6));
+    prov_err_lbl = lv_obj_create(win);
+    lv_obj_set_width(prov_err_lbl, PROV_FIELD_W);
+    lv_obj_set_height(prov_err_lbl, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(prov_err_lbl, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(prov_err_lbl, 0, 0);
+    lv_obj_set_style_pad_all(prov_err_lbl, 0, 0);
+    lv_obj_add_flag(prov_err_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *msg = mk_label(prov_err_lbl, "");
+    lv_obj_set_style_text_color(msg, lv_color_hex(0xff6666), 0);
+    prov_spacer(win);
+    lv_obj_t *row = prov_row(win);
+    prov_btn(row, "Next", C_ACCENT, prov_identity_next_cb, NULL);
+    lv_group_focus_obj(prov_name_in);
+}
+
+/* ---- page 2: WiFi ---- */
+static void prov_next_cb(lv_event_t *e)
+{
+    prov_goto(PROV_TAILNET);
+}
+
+static void prov_back_identity_cb(lv_event_t *e)
+{
+    prov_goto(PROV_IDENTITY);
+}
+
+static void prov_back_wifi_cb(lv_event_t *e)
+{
+    prov_goto(PROV_WIFI);
+}
+
+static void prov_wifi_connect_cb(lv_event_t *e)
+{
+    char ssid[33];
+    char pw[65];
+    lv_snprintf(ssid, sizeof(ssid), "%s", lv_textarea_get_text(prov_ssid_in));
+    lv_snprintf(pw, sizeof(pw), "%s", lv_textarea_get_text(prov_wpw_in));
+    if (!ssid[0]) {
+        prov_show_err("ssid is required");
+        return;
+    }
+    net_connect(ssid, pw);
+    prov_wifi_tried = true;
+    prov_wifi_t0 = esp_timer_get_time();
+    if (prov_status_txt) {
+        lv_label_set_text(prov_status_txt, "connecting...");
+        lv_obj_clear_flag(prov_status_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void prov_build_wifi(void)
+{
+    lv_obj_t *win = s_prov_win;
+    prov_layout(win, "cyberdeck setup   2/3   wifi");
+    const char *cur = net_current_ssid();
+    if (cur && *cur) {
+        /* known network already up: skip straight to pairing */
+        char msg[48];
+        snprintf(msg, sizeof(msg), "connected to %s", cur);
+        lv_obj_t *l = prov_label(win, msg, C_ACCENT);
+        lv_obj_set_width(l, LV_PCT(100));
+        prov_spacer(win);
+        lv_obj_t *row = prov_row(win);
+        lv_obj_t *next = prov_btn(row, "Next", C_ACCENT, prov_next_cb, NULL);
+        lv_group_focus_obj(next);
+        return;
+    }
+    prov_label(win, "wifi ssid", C_FG);
+    prov_ssid_in = prov_field(win, "");
+    prov_label(win, "wifi password", C_FG);
+    prov_wpw_in = prov_field(win, ""); /* cleartext, like page 1 */
+    prov_err_lbl = lv_obj_create(win);
+    lv_obj_set_width(prov_err_lbl, PROV_FIELD_W);
+    lv_obj_set_height(prov_err_lbl, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(prov_err_lbl, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(prov_err_lbl, 0, 0);
+    lv_obj_set_style_pad_all(prov_err_lbl, 0, 0);
+    lv_obj_add_flag(prov_err_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *msg = mk_label(prov_err_lbl, "");
+    lv_obj_set_style_text_color(msg, lv_color_hex(0xff6666), 0);
+    prov_status_lbl = lv_obj_create(win);
+    lv_obj_set_width(prov_status_lbl, PROV_FIELD_W);
+    lv_obj_set_height(prov_status_lbl, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(prov_status_lbl, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(prov_status_lbl, 0, 0);
+    lv_obj_set_style_pad_all(prov_status_lbl, 0, 0);
+    lv_obj_add_flag(prov_status_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_t *st = mk_label(prov_status_lbl, "");
+    lv_obj_set_style_text_color(st, lv_color_hex(0x9aa0a6), 0);
+    prov_status_txt = st;
+    prov_spacer(win);
+    lv_obj_t *row = prov_row(win);
+    prov_btn(row, "Back", C_FG, prov_back_identity_cb, NULL);
+    prov_btn(row, "Connect", C_ACCENT, prov_wifi_connect_cb, NULL);
+    lv_group_focus_obj(prov_ssid_in);
+}
+
+/* ---- page 3: tailnet pairing ---- */
+static void prov_done_cb(lv_event_t *e)
+{
+    if (!ml_connected()) {
+        if (prov_status_txt) {
+            lv_label_set_text(prov_status_txt,
+                              "tailnet not joined yet - scan the QR first");
+        }
+        return;
+    }
+    prov_set_paired();
+    prov_close();
+}
+
+static void prov_build_tailnet(void)
+{
+    lv_obj_t *win = s_prov_win;
+    prov_layout(win, "cyberdeck setup   3/3   tailscale");
+    /* QR area: the code appears here once MicroLink has a login URL */
+    prov_qr_area = lv_obj_create(win);
+    lv_obj_set_size(prov_qr_area, PROV_QR_AREA, PROV_QR_AREA);
+    lv_obj_set_style_bg_opa(prov_qr_area, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(prov_qr_area, 0, 0);
+    lv_obj_set_style_pad_all(prov_qr_area, 0, 0);
+    lv_obj_set_flex_flow(prov_qr_area, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(prov_qr_area, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    prov_status_lbl = lv_obj_create(win);
+    lv_obj_set_width(prov_status_lbl, PROV_FIELD_W);
+    lv_obj_set_height(prov_status_lbl, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(prov_status_lbl, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(prov_status_lbl, 0, 0);
+    lv_obj_set_style_pad_all(prov_status_lbl, 0, 0);
+    lv_obj_t *st = mk_label(prov_status_lbl, "waiting for the tailnet login link...");
+    lv_obj_set_style_text_color(st, lv_color_hex(0x9aa0a6), 0);
+    prov_status_txt = st;
+    prov_spacer(win);
+    lv_obj_t *row = prov_row(win);
+    prov_btn(row, "Back", C_FG, prov_back_wifi_cb, NULL);
+    lv_obj_t *done = prov_btn(row, "Done", C_ACCENT, prov_done_cb, NULL);
+    lv_group_focus_obj(done);
+}
+
+static void prov_close(void)
+{
+    if (s_prov_win) {
+        lv_obj_del(s_prov_win);
+        s_prov_win = NULL;
+    }
+    if (s_indev) {
+        lv_indev_set_group(s_indev, grp);
+    }
+    if (s_prov_grp) {
+        lv_group_del(s_prov_grp);
+        s_prov_grp = NULL;
+    }
+    kbd_set_overlay_mode(false);
+    s_prov_active = false;
+    sshm_init(); /* deferred while the wizard was up */
+}
+
+static void prov_goto(int page)
+{
+    if (s_prov_win) {
+        lv_obj_del(s_prov_win);
+        s_prov_win = NULL;
+    }
+    prov_name_in = prov_pw_in = prov_ssid_in = prov_wpw_in = NULL;
+    prov_err_lbl = prov_status_lbl = prov_status_txt = NULL;
+    prov_qr_area = prov_qr = NULL;
+    s_prov_qr_url[0] = '\0';
+    s_prov_page = page;
+
+    s_prov_win = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(s_prov_win, HOR, VER);
+    lv_obj_set_pos(s_prov_win, 0, 0);
+    lv_obj_set_style_bg_color(s_prov_win, C_BG, 0);
+    lv_obj_set_style_bg_opa(s_prov_win, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_prov_win, 0, 0);
+    lv_obj_set_style_pad_all(s_prov_win, 0, 0);
+    flat(s_prov_win);
+
+    switch (page) {
+    case PROV_IDENTITY:
+        prov_build_identity();
+        break;
+    case PROV_WIFI:
+        prov_wifi_tried = false;
+        prov_build_wifi();
+        break;
+    case PROV_TAILNET:
+        /* MicroLink needs the provisioned device name — init it now. */
+        ml_init();
+        prov_build_tailnet();
+        break;
+    }
+}
+
+/* Poll from the ui task (2 s cadence, under the display lock): drive page
+ * transitions and refresh the QR / status. */
+static void prov_poll(void)
+{
+    if (!s_prov_active) {
+        return;
+    }
+    if (s_prov_page == PROV_WIFI) {
+        const char *ssid = net_current_ssid();
+        if (ssid && *ssid) {
+            prov_goto(PROV_TAILNET); /* WiFi up -> pairing page */
+            return;
+        }
+        if (prov_wifi_tried &&
+            esp_timer_get_time() - prov_wifi_t0 >
+                (int64_t)PROV_WIFI_TIMEOUT_S * 1000000LL) {
+            prov_wifi_tried = false;
+            if (prov_status_txt) {
+                lv_label_set_text(prov_status_txt,
+                                  "connection failed - check ssid and password");
+            }
+        }
+    } else if (s_prov_page == PROV_TAILNET) {
+        if (ml_connected()) {
+            uint32_t ip = ml_vpn_ip(); /* host byte order: A=(ip>>24).. */
+            char msg[48];
+            snprintf(msg, sizeof(msg), "tailnet joined - %u.%u.%u.%u",
+                     (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
+                     (unsigned)((ip >> 8) & 0xFF), (unsigned)(ip & 0xFF));
+            if (prov_status_txt) {
+                lv_label_set_text(prov_status_txt, msg);
+            }
+            if (prov_qr) {
+                lv_obj_del(prov_qr);
+                prov_qr = NULL;
+            }
+            return;
+        }
+        char url[MICROLINK_AUTH_URL_MAX];
+        if (ml_pairing_url(url, sizeof(url))) {
+            if (strcmp(url, s_prov_qr_url) != 0) {
+                snprintf(s_prov_qr_url, sizeof(s_prov_qr_url), "%s", url);
+                if (prov_qr) {
+                    lv_obj_del(prov_qr);
+                }
+                prov_qr = lv_qrcode_create(prov_qr_area);
+                lv_qrcode_set_size(prov_qr, PROV_QR_AREA - 20);
+                lv_qrcode_set_data(prov_qr, url);
+            }
+            if (prov_status_txt) {
+                lv_label_set_text(prov_status_txt,
+                                  "scan to join your tailnet "
+                                  "(the link is a credential until used)");
+            }
+        }
+    }
+}
+
+/* ---- device password lock screen ----
+ * Shown on every boot (and on wake from sleep via ui_lock_show()) while a
+ * device password is stored in NVS. Fullscreen, covers the whole UI, and
+ * consumes all keyboard input until the password is confirmed with Enter.
+ * Wrong password: the field is cleared (no message — the screen shows
+ * nothing else). Touch is not a concern: the deck has no touch input device.
+ */
+
+#define LOCK_FIELD_W 320
+
+/* Printable ASCII only — the textarea would otherwise insert control chars
+ * (e.g. ESC) into the password buffer. */
+static const char LOCK_ACCEPTED[] =
+    " !\"#$%&'()*+,-./0123456789:;<=>?"
+    "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
+    "abcdefghijklmnopqrstuvwxyz{|}~";
+
+static bool s_lock_active = false;
+static lv_obj_t *lock_win = NULL;
+static lv_obj_t *lock_in = NULL;
+static lv_group_t *s_lock_grp = NULL;
+
+bool ui_lock_active(void)
+{
+    return s_lock_active;
+}
+
+/* Enter pressed: correct password closes the lock, wrong one clears the field. */
+static void lock_ready_cb(lv_event_t *e)
+{
+    char entered[PROV_PW_MAX + 1];
+    lv_snprintf(entered, sizeof(entered), "%s", lv_textarea_get_text(lock_in));
+    if (strcmp(entered, prov_password()) == 0) {
+        if (lock_win) {
+            lv_obj_del(lock_win);
+            lock_win = NULL;
+        }
+        if (s_lock_grp) {
+            lv_group_del(s_lock_grp);
+            s_lock_grp = NULL;
+        }
+        if (s_indev) {
+            lv_indev_set_group(s_indev, grp);
+        }
+        kbd_set_overlay_mode(false); /* terminal input lives again */
+        s_lock_active = false;
+    } else {
+        lv_textarea_set_text(lock_in, "");
+    }
+}
+
+/* Caller holds the display lock. */
+static void lock_open(void)
+{
+    lock_win = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(lock_win, HOR, VER);
+    lv_obj_set_pos(lock_win, 0, 0);
+    lv_obj_set_style_bg_color(lock_win, C_BG, 0);
+    lv_obj_set_style_bg_opa(lock_win, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(lock_win, 0, 0);
+    lv_obj_set_style_pad_all(lock_win, 0, 0);
+    flat(lock_win);
+    lv_obj_set_flex_flow(lock_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(lock_win, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+
+    s_lock_grp = lv_group_create();
+    lock_in = lv_textarea_create(lock_win);
+    lv_textarea_set_one_line(lock_in, true);
+    lv_textarea_set_password_mode(lock_in, true);
+    lv_textarea_set_password_show_time(lock_in, 0); /* never reveal typed chars */
+    lv_textarea_set_accepted_chars(lock_in, LOCK_ACCEPTED);
+    lv_textarea_set_max_length(lock_in, PROV_PW_MAX);
+    lv_obj_set_size(lock_in, LOCK_FIELD_W, 48);
+    lv_obj_set_style_bg_color(lock_in, C_TERM, 0);
+    lv_obj_set_style_bg_opa(lock_in, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(lock_in, C_FG, 0);
+    lv_obj_set_style_text_font(lock_in, ui_font(), 0);
+    lv_obj_set_style_border_width(lock_in, 2, 0);
+    lv_obj_set_style_border_color(lock_in, C_ACCENT, 0);
+    flat(lock_in);
+    lv_group_add_obj(s_lock_grp, lock_in);
+    lv_obj_add_event_cb(lock_in, lock_ready_cb, LV_EVENT_READY, NULL);
+
+    lv_indev_set_group(s_indev, s_lock_grp);
+    lv_group_focus_obj(lock_in);
+    kbd_set_overlay_mode(true); /* keys go to LVGL only; terminal input dead */
+    s_lock_active = true;
+    ESP_LOGI("ui", "lock screen active (device password set)");
+}
+
+void ui_lock_show(void)
+{
+    if (!lvgl_display_lock(300)) {
+        return;
+    }
+    /* Boot check + wake-from-sleep hook. The provisioning wizard takes
+     * precedence (it already covers the screen on first boot). */
+    if (!s_lock_active && !s_prov_active && prov_password()[0] != '\0') {
+        lock_open();
+    }
+    lvgl_display_unlock();
+}
+
+/* ---- wifi picker ---- */
+
+static int find_known_idx(const char *ssid)
+{
+    for (int i = 0; i < net_known_count(); i++) {
+        char s[33];
+        char pw[64];
+        if (net_known_get(i, s, sizeof(s), pw, sizeof(pw)) == ESP_OK &&
+            strcmp(s, ssid) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void wifi_pick_cb(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= s_scan_n) {
+        return;
+    }
+    char ssid[33];
+    snprintf(ssid, sizeof(ssid), "%s", s_scan_ssids[i]);
+    lv_obj_del(wifi_win);
+    wifi_win = NULL;
+    wifi_list = NULL;
+    set_overlay(false);
+    if (s_scan_known[i]) {
+        net_connect(ssid, NULL); /* stored password */
+    } else {
+        open_wifi_pwd(i, ssid);
+    }
+}
+
+static void wifi_forget_cb(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i < 0 || i >= s_scan_n) {
+        return;
+    }
+    int kidx = find_known_idx(s_scan_ssids[i]);
+    if (kidx >= 0) {
+        net_forget(kidx);
+    }
+    rebuild_wifi_list();
+}
+
+static void wifi_open_cb(lv_event_t *e)
+{
+    open_wifi_dialog();
+}
+
+static void wifi_pwd_connect_cb(lv_event_t *e)
+{
+    char pw[64];
+    lv_snprintf(pw, sizeof(pw), "%s", lv_textarea_get_text(wifi_pwd_area));
+    char ssid[33];
+    snprintf(ssid, sizeof(ssid), "%s", wifi_pwd_ssid);
+    lv_obj_del(wifi_pwd_win);
+    wifi_pwd_win = NULL;
+    wifi_pwd_area = NULL;
+    set_overlay(false);
+    net_connect(ssid, pw);
+}
+
+static void wifi_pwd_cancel_cb(lv_event_t *e)
+{
+    if (wifi_pwd_win) {
+        lv_obj_del(wifi_pwd_win);
+        wifi_pwd_win = NULL;
+        wifi_pwd_area = NULL;
+    }
+    set_overlay(false);
+}
+
+static void open_wifi_pwd(int i, const char *ssid)
+{
+    wifi_pwd_i = i;
+    snprintf(wifi_pwd_ssid, sizeof(wifi_pwd_ssid), "%s", ssid);
+    wifi_pwd_win = make_panel(360, 200);
+    lv_obj_set_flex_flow(wifi_pwd_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(wifi_pwd_win, 8, 0);
+    lv_obj_t *hdr = mk_label(wifi_pwd_win, ssid);
+    lv_obj_set_width(hdr, LV_PCT(100));
+    wifi_pwd_area = lv_textarea_create(wifi_pwd_win);
+    lv_textarea_set_one_line(wifi_pwd_area, true);
+    lv_textarea_set_password_mode(wifi_pwd_area, true);
+    lv_obj_set_width(wifi_pwd_area, LV_PCT(100));
+    lv_obj_set_height(wifi_pwd_area, 40);
+    flat(wifi_pwd_area);
+    lv_obj_set_style_bg_color(wifi_pwd_area, C_TERM, 0);
+    lv_obj_set_style_bg_opa(wifi_pwd_area, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(wifi_pwd_area, C_FG, 0);
+    lv_obj_set_style_text_font(wifi_pwd_area, ui_font(), 0);
+    if (grp) {
+        lv_group_add_obj(grp, wifi_pwd_area);
+        lv_group_focus_obj(wifi_pwd_area);
+    }
+    lv_obj_t *spacer = lv_obj_create(wifi_pwd_win); /* pin button row to bottom */
+    lv_obj_set_flex_grow(spacer, 1);
+    lv_obj_set_style_bg_opa(spacer, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(spacer, 0, 0);
+    lv_obj_set_style_pad_all(spacer, 0, 0);
+    lv_obj_t *row = lv_obj_create(wifi_pwd_win);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, 44);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_t *ok = mk_btn(row, "Connect", C_BTN, C_ACCENT, wifi_pwd_connect_cb, NULL);
+    lv_obj_t *no = mk_btn(row, "Cancel", C_BTN, C_FG, wifi_pwd_cancel_cb, NULL);
+    lv_obj_set_flex_grow(ok, 1);
+    lv_obj_set_flex_grow(no, 1);
+    set_overlay(true);
+}
+
+static void rebuild_wifi_list(void)
+{
+    if (!wifi_win || !wifi_list) {
+        return;
+    }
+    static const char *tmp_ptr[WIFI_SCAN_MAX];
+    static int tmp_rssi[WIFI_SCAN_MAX];
+    s_scan_n = net_scan_results(tmp_ptr, tmp_rssi, s_scan_known, WIFI_SCAN_MAX);
+    for (int i = 0; i < s_scan_n; i++) {
+        snprintf(s_scan_ssids[i], sizeof(s_scan_ssids[i]), "%s", tmp_ptr[i]);
+    }
+    lv_obj_clean(wifi_list);
+    for (int i = 0; i < s_scan_n; i++) {
+        lv_obj_t *row = lv_obj_create(wifi_list);
+        lv_obj_set_width(row, LV_PCT(100));
+        lv_obj_set_height(row, 40);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_bg_color(row, C_PANEL, 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+        lv_obj_set_style_pad_all(row, 4, 0);
+        flat(row);
+        lv_obj_t *nm = mk_label(row, s_scan_ssids[i]);
+        lv_obj_set_flex_grow(nm, 1);
+        lv_obj_set_style_align(nm, LV_ALIGN_LEFT_MID, 0);
+        lv_obj_add_event_cb(nm, wifi_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (s_scan_known[i]) {
+            lv_obj_t *del =
+                mk_icon_btn(row, MDI_MINUS, C_BTN, C_FG, wifi_forget_cb, (void *)(intptr_t)i, 4);
+            lv_obj_set_style_bg_opa(del, LV_OPA_TRANSP, 0);
+        }
+    }
+}
+
+static void open_wifi_dialog(void)
+{
+    wifi_win = make_panel(360, 400);
+    lv_obj_set_flex_flow(wifi_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(wifi_win, 8, 0);
+    lv_obj_t *hdr = mk_label(wifi_win, "wifi networks");
+    lv_obj_set_width(hdr, LV_PCT(100));
+    wifi_list = lv_obj_create(wifi_win);
+    lv_obj_set_width(wifi_list, LV_PCT(100));
+    lv_obj_set_flex_grow(wifi_list, 1);
+    lv_obj_set_style_bg_opa(wifi_list, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(wifi_list, 0, 0);
+    lv_obj_set_style_pad_all(wifi_list, 0, 0);
+    lv_obj_set_flex_flow(wifi_list, LV_FLEX_FLOW_COLUMN);
+    rebuild_wifi_list();
+    net_scan_start(); /* refresh cache; list rebuilds every 2 s while open */
+    set_overlay(true);
+}
+
+/* ---- ssh public key panel ---- */
+
+static void sshkey_close_cb(lv_event_t *e)
+{
+    (void)e;
+    if (sshkey_win) {
+        lv_obj_del(sshkey_win);
+        sshkey_win = NULL;
+    }
+    set_overlay(false);
+}
+
+void ui_show_sshkey(void)
+{
+    if (sshkey_win) {
+        return; /* already open */
+    }
+    char line[SSHKEY_LINE_MAX];
+    if (sshkey_authorized_keys_line(line, sizeof(line)) <= 0) {
+        sshkey_load(); /* first use: generate + persist to NVS */
+        if (sshkey_authorized_keys_line(line, sizeof(line)) <= 0) {
+            show_error("ssh key not ready");
+            return;
+        }
+    }
+    sshkey_win = make_panel(700, 520);
+    lv_obj_set_flex_flow(sshkey_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(sshkey_win, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_all(sshkey_win, 12, 0);
+
+    /* header: back arrow + title */
+    lv_obj_t *hdr = lv_obj_create(sshkey_win);
+    lv_obj_set_width(hdr, LV_PCT(100));
+    lv_obj_set_height(hdr, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hdr, 0, 0);
+    lv_obj_set_style_pad_all(hdr, 0, 0);
+    lv_obj_t *back = mk_icon_btn(hdr, MDI_ARROW_LEFT, C_BTN, C_FG, sshkey_close_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
+    lv_obj_t *title = mk_label(hdr, "ssh public key");
+    lv_obj_set_flex_grow(title, 1);
+    lv_obj_set_style_align(title, LV_ALIGN_LEFT_MID, 0);
+
+    /* QR of the authorized_keys line */
+    lv_obj_t *qr = lv_qrcode_create(sshkey_win);
+    lv_qrcode_set_size(qr, 360);
+    lv_qrcode_set_data(qr, line);
+
+    lv_obj_t *hint = mk_label(sshkey_win,
+                              "scan to copy, then paste into ~/.ssh/authorized_keys");
+    lv_obj_set_width(hint, LV_PCT(100));
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+
+    /* raw authorized_keys line as a text fallback */
+    lv_obj_t *raw = mk_label(sshkey_win, line);
+    lv_obj_set_width(raw, LV_PCT(100));
+    lv_label_set_long_mode(raw, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(raw, lv_color_hex(0x9aa0a6), 0);
+
+    set_overlay(true);
+    if (grp) {
+        lv_group_focus_obj(back);
+    }
+}
+
+static void sshkey_open_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_show_sshkey();
+}
+
+/* ---- top bar refresh ---- */
+
+static void refresh_topbar(void)
+{
+    if (ssid_lbl) {
+        const char *ssid = net_current_ssid();
+        lv_label_set_text(ssid_lbl, (ssid && *ssid) ? ssid : "--");
+    }
+    if (wifi_icon_lbl) {
+        char txt[8];
+        utf8_of(wifi_cp(), txt);
+        lv_label_set_text(wifi_icon_lbl, txt);
+    }
+    if (volt_lbl) {
+        char vb[16];
+        int mv = net_battery_mv();
+        if (mv >= 0) {
+            snprintf(vb, sizeof(vb), "%d.%dV", mv / 1000, (mv / 100) % 10);
+        } else {
+            snprintf(vb, sizeof(vb), "--");
+        }
+        lv_label_set_text(volt_lbl, vb);
+    }
+}
+
+/* ---- error dialog forward (used by event handling) ---- */
+
+/* ---- keyboard indev ---- */
+
+/* LVGL only counts a keypad press on a RELEASED->PRESSED transition, so two
+ * keys popped on consecutive PRESSED cycles would lose the second one. Emit
+ * the release in between and hold the new key for the next cycle. */
+static uint32_t s_kbd_hold = 0;
+static bool s_kbd_hold_valid = false;
+static bool s_kbd_pressed = false;
+
+static void indev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    uint32_t key = 0;
+    QueueHandle_t q = kbd_key_queue();
+    bool press = false;
+
+    if (s_kbd_hold_valid) {
+        /* previous cycle was a release: press the held key (no pop) */
+        key = s_kbd_hold;
+        s_kbd_hold_valid = false;
+        press = true;
+    } else if (s_kbd_pressed) {
+        /* previous cycle was a press: LVGL needs a release in between —
+         * report it now and queue the next key for the cycle after it */
+        key = 0;
+        if (q && xQueueReceive(q, &key, 0) == pdTRUE) {
+            s_kbd_hold = key;
+            s_kbd_hold_valid = true;
+        }
+    } else if (q && xQueueReceive(q, &key, 0) == pdTRUE) {
+        press = true;
+    }
+
+    s_kbd_pressed = press;
+    data->key = key;
+    data->state = press ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+/* ---- build UI ---- */
+
+static void build_ui(void)
+{
+    root = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(root, HOR, VER);
+    lv_obj_set_style_pad_all(root, 0, 0);
+    lv_obj_set_style_bg_color(root, C_BG, 0);
+    lv_obj_set_style_border_width(root, 0, 0);
+    lv_obj_set_flex_flow(root, LV_FLEX_FLOW_COLUMN);
+
+    topbar = lv_obj_create(root);
+    lv_obj_set_size(topbar, LV_PCT(100), TOPBAR_H);
+    lv_obj_set_style_pad_all(topbar, 0, 0);
+    lv_obj_set_style_pad_hor(topbar, 4, 0);
+    lv_obj_set_style_bg_color(topbar, C_BG, 0);
+    lv_obj_set_style_border_width(topbar, 0, 0);
+    lv_obj_set_flex_flow(topbar, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(topbar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *tb_btns[3];
+    tb_btns[0] = mk_icon_btn(topbar, MDI_VIEW_SPLIT_V, C_BTN, C_FG, split_toggle_cb, NULL, 4);
+    tb_btns[1] = mk_icon_btn(topbar, MDI_ARROW_LEFT, C_BTN, C_FG, arrow_left_cb, NULL, 4);
+    tb_btns[2] = mk_icon_btn(topbar, MDI_ARROW_RIGHT, C_BTN, C_FG, arrow_right_cb, NULL, 4);
+    /* flat: top-bar icon buttons have no background at all */
+    for (int i = 0; i < 3; i++) {
+        lv_obj_set_style_bg_opa(tb_btns[i], LV_OPA_TRANSP, 0);
+    }
+
+    lv_obj_t *spacer = lv_obj_create(topbar);
+    lv_obj_set_size(spacer, 0, 0);
+    lv_obj_set_flex_grow(spacer, 1);
+    lv_obj_set_style_bg_opa(spacer, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(spacer, 0, 0);
+    lv_obj_set_style_pad_all(spacer, 0, 0);
+
+    ssid_lbl = mk_label(topbar, "--");
+    lv_obj_t *key_btn = mk_icon_btn(topbar, MDI_KEY, C_BTN, C_FG, sshkey_open_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(key_btn, LV_OPA_TRANSP, 0);
+    lv_obj_t *wifi_btn = mk_icon_btn(topbar, wifi_cp(), C_BTN, C_FG, wifi_open_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
+    /* keep the icon label for periodic refresh */
+    wifi_icon_lbl = lv_obj_get_child(wifi_btn, 0);
+    int mv = net_battery_mv();
+    char vb[16];
+    if (mv >= 0) {
+        snprintf(vb, sizeof(vb), "%d.%dV", mv / 1000, (mv / 100) % 10);
+    } else {
+        snprintf(vb, sizeof(vb), "--");
+    }
+    volt_lbl = mk_label(topbar, vb);
+
+    content = lv_obj_create(root);
+    lv_obj_set_size(content, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_flex_grow(content, 1);
+    lv_obj_set_flex_flow(content, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_all(content, 0, 0);
+    lv_obj_set_style_border_width(content, 0, 0);
+    lv_obj_set_style_bg_color(content, C_BG, 0);
+
+    for (int i = 0; i < 2; i++) {
+        pane[i] = lv_obj_create(content);
+        lv_obj_set_size(pane[i], LV_PCT(100), LV_PCT(100));
+        lv_obj_set_flex_grow(pane[i], 1);
+        lv_obj_set_flex_flow(pane[i], LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_all(pane[i], 0, 0);
+        lv_obj_set_style_pad_row(pane[i], 0, 0);
+        lv_obj_set_style_bg_color(pane[i], C_BG, 0);
+        lv_obj_set_style_border_width(pane[i], 0, 0);
+
+        /* terminal area: term_t widgets are added here per tab */
+        termbox[i] = lv_obj_create(pane[i]);
+        lv_obj_set_flex_grow(termbox[i], 1);
+        lv_obj_set_width(termbox[i], LV_PCT(100));
+        lv_obj_set_style_bg_color(termbox[i], C_TERM, 0);
+        lv_obj_set_style_border_width(termbox[i], 0, 0);
+        lv_obj_set_style_pad_all(termbox[i], 0, 0);
+
+        /* bottom strip: fixed 3+TABBAR_H so flex slack can't open a gap */
+        lv_obj_t *bottom = lv_obj_create(pane[i]);
+        lv_obj_set_size(bottom, LV_PCT(100), 3 + TABBAR_H);
+        lv_obj_set_flex_flow(bottom, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_all(bottom, 0, 0);
+        lv_obj_set_style_pad_row(bottom, 0, 0);
+        lv_obj_set_style_bg_color(bottom, C_BG, 0);
+        lv_obj_set_style_border_width(bottom, 0, 0);
+
+        pane_line[i] = lv_obj_create(bottom);
+        lv_obj_set_size(pane_line[i], LV_PCT(100), 3);
+        lv_obj_set_style_bg_color(pane_line[i], C_TERM, 0);
+        lv_obj_set_style_bg_opa(pane_line[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(pane_line[i], 0, 0);
+        lv_obj_set_style_radius(pane_line[i], 0, 0);
+        lv_obj_set_style_pad_all(pane_line[i], 0, 0);
+
+        bar[i] = lv_obj_create(bottom);
+        lv_obj_set_size(bar[i], LV_PCT(100), TABBAR_H);
+        lv_obj_set_flex_flow(bar[i], LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(bar[i], LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_all(bar[i], 0, 0);
+        lv_obj_set_style_bg_color(bar[i], C_BG, 0);
+        lv_obj_set_style_border_width(bar[i], 0, 0);
+    }
+    lv_obj_add_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
+    rebuild_bar(0);
+    rebuild_bar(1);
+}
+
+/* ---- ui task: events, top bar, wifi refresh ---- */
+
+static void handle_event(const sshm_ev_t *ev)
+{
+    switch (ev->type) {
+    case SSHM_CONNECTED:
+        break;
+    case SSHM_LOST:
+        /* Session dropped; sshmgr auto-reconnects and re-attaches the open
+         * tabs. Tabs stay in place; tmux redraws them once data resumes. */
+        break;
+    case SSHM_FAILED:
+        if (ev->tab >= 0) {
+            int idx = find_tab_by_tid(ev->host, ev->tab);
+            if (idx >= 0) {
+                close_tab(idx);
+            }
+            show_error("failed to open tmux session");
+        } else {
+            if (dd_state == DD_AWAIT && ev->host == dd_hi) {
+                close_dd();
+                show_error("connection failed");
+            }
+        }
+        break;
+    case SSHM_SESSIONS:
+        if (ev->host == dd_hi && dd_state == DD_AWAIT) {
+            s_n_sessions = ev->n_sessions;
+            for (int i = 0; i < s_n_sessions; i++) {
+                snprintf(s_sessions[i], SSHM_SESS_LEN, "%s", ev->sessions[i]);
+            }
+            open_tmux_dropdown(ev->host, dd_pane);
+        }
+        break;
+    case SSHM_DATA: {
+        int idx = find_tab_by_tid(ev->host, ev->tab);
+        if (idx >= 0 && tabs[idx].term) {
+            term_feed(tabs[idx].term, ev->data, ev->data_len);
+        }
+        break;
+    }
+    case SSHM_EOF: {
+        int idx = find_tab_by_tid(ev->host, ev->tab);
+        if (idx >= 0) {
+            close_tab(idx);
+        }
+        break;
+    }
+    case SSHM_TAB_OPEN:
+        break;
+    default:
+        break;
+    }
+}
+
+static void ui_task(void *arg)
+{
+    sshm_ev_t ev;
+    int64_t last_topbar = 0;
+    int64_t last_wifi = 0;
+    int64_t last_prov = 0;
+    for (;;) {
+        bool got = sshm_next_event(&ev, 50);
+        if (got) {
+            if (lvgl_display_lock(300)) {
+                handle_event(&ev);
+                lvgl_display_unlock();
+            }
+        }
+        int64_t now = esp_timer_get_time();
+        if (now - last_topbar > 5000000LL) {
+            last_topbar = now;
+            if (lvgl_display_lock(100)) {
+                refresh_topbar();
+                lvgl_display_unlock();
+            }
+        }
+        if (wifi_win && now - last_wifi > 2000000LL) {
+            last_wifi = now;
+            if (lvgl_display_lock(100)) {
+                rebuild_wifi_list();
+                lvgl_display_unlock();
+            }
+        }
+        if (now - last_prov > 2000000LL) {
+            last_prov = now;
+            if (lvgl_display_lock(100)) {
+                prov_poll();
+                lvgl_display_unlock();
+            }
+        }
+    }
+}
+
+/* keyboard terminal bytes → active tab (ui task context via queue) */
+static void kbd_term_cb(const uint8_t *data, int len)
+{
+    /* Routed through the ui task: send directly to sshmgr (thread-safe queues) */
+    int p = cur_pane;
+    int idx = active_tab[p];
+    if (idx < 0 || idx >= n_tabs) {
+        return;
+    }
+    sshm_send_input(tabs[idx].host, tabs[idx].tid, data, len);
+}
+
+/* Shift+Up/Down/PgUp/PgDn → scroll the active tab's scrollback. Called from the
+ * kbd task, so take the display lock before touching the terminal widget. */
+static void kbd_scroll_cb(int dir, int page)
+{
+    if (!lvgl_display_lock(100)) {
+        return;
+    }
+    int p = cur_pane;
+    int idx = active_tab[p];
+    if (idx >= 0 && idx < n_tabs && tabs[idx].term) {
+        int lines = page ? term_rows(tabs[idx].term) : 1;
+        term_scroll(tabs[idx].term, dir * lines);
+    }
+    lvgl_display_unlock();
+}
+
+void ui_init(void)
+{
+    grp = lv_group_create();
+    lv_group_set_default(grp);
+
+    lv_indev_t *indev = lv_indev_create();
+    lv_indev_set_type(indev, LV_INDEV_TYPE_KEYPAD);
+    lv_indev_set_read_cb(indev, indev_read_cb);
+    lv_indev_set_group(indev, grp);
+    s_indev = indev;
+
+    kbd_set_term_cb(kbd_term_cb);
+    kbd_set_scroll_cb(kbd_scroll_cb);
+
+    build_ui();
+
+#if CONFIG_CYBERDECK_TAILSCALE
+    if (!prov_complete()) {
+        /* First boot (or pairing lost): fullscreen setup wizard on top of
+         * the built UI; SSH manager + MicroLink stay deferred until it
+         * completes (main.c checks ui_prov_active()). */
+        s_prov_active = true;
+        s_prov_grp = lv_group_create();
+        lv_indev_set_group(indev, s_prov_grp);
+        kbd_set_overlay_mode(true);
+        prov_goto(prov_has_identity() ? PROV_WIFI : PROV_IDENTITY);
+    }
+#endif
+
+    /* Lock screen: boot check while a device password is stored. */
+    ui_lock_show();
+
+    xTaskCreate(ui_task, "ui", 8192, NULL, 4, NULL);
+}

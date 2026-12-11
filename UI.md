@@ -1,0 +1,155 @@
+# S31 Cyberdeck — UI Design
+
+Bare-metal path (ESP-IDF + LVGL v9, 1024×600 landscape). Deck = IO only; all work happens in tmux sessions on remote hosts. This doc defines the session-management UI and the LVGL widgets behind it.
+
+## 1. Concepts
+
+| Concept | Meaning |
+|---|---|
+| **Host** | Remote machine **discovered at runtime** from the tailnet peer table (online peers only, optional `CONFIG_CYBERDECK_PEER_PREFIX` allowlist). One SSH user for all hosts (`CONFIG_CYBERDECK_SSH_USER`); the deck signs in with its own on-device ed25519 key (§3.8). No credential input fields; the host list changes with tailnet membership, not re-flash. |
+| **SSH connection** | One libssh session per host. Ref-counted: lives as long as ≥1 open tmux view references it. |
+| **Tmux view** | One `ssh_channel` inside a host's SSH connection running `tmux new -A -s NAME` (attach-or-create). **One tab per tmux session** — multi-attach not allowed (see §6). |
+| **Tab** | One tmux view shown in one pane's tab bar. |
+| **Pane (view)** | Full screen (single mode) or half screen (split mode). Each pane has its own terminal area + its own bottom tab bar. |
+
+## 2. Layout
+
+```
+Single view (1024×600)              Split view (2× 512×600)
+┌──────────────────────────┐        ┌───────────┬───────────┐
+│ [⫿][◀][▶]    net ← RSSI │        │ [⫿][◀][▶] │           │
+│                          │        │ terminal  │ terminal  │
+│      terminal area       │        │           │           │
+│                          │        ├───────────┼───────────┤
+├──────────────────────────┤        │ tab | [+] │ tab | tab │
+│ tab1 │ tab2 │ … │ [+]    │        │     ↑     │     ↑     │
+└──────────────────────────┘        │ per-pane  │ per-pane  │
+                                    │ tab bars  │ tab bars  │
+                                    └───────────┴───────────┘
+```
+
+- **Top bar** (~32 px, spans full screen width):
+  - Left: **split toggle** button (~32×32), then **◀ / ▶ arrow buttons** right of it.
+  - Arrows move the active tab: one position left/right within the current view's tab list; when the active tab is already at the start/end of the current view's tabs, the arrow moves it to the other view's tab list (end/beginning there). No-op in single mode at the edges.
+  - Far right: **network name** label, **key** icon (MDI `key` U+F0306 → SSH public-key panel, §3.8), **filling WiFi symbol** (MDI `wifi-strength-1..4`, glyph picked from RSSI buckets, white; clickable → opens the WiFi picker, §3.6), then the **battery voltage** as plain text (e.g. `3.9V`, 1S pack) at the right edge — no icon.
+- **Tab bar**: bottom of each pane, fixed height ~40 px. Tabs left→right, **plus button rightmost**. When the bar is full, the plus button is hidden (no overflow scrolling).
+- **Terminal area**: remainder of the pane (below top bar, above tab bar).
+- **Theme**: dark grey (background `#24262a`, panels `#2e3238`, buttons `#3a4046`, terminal `#101214`), white text/icons, neon green `#39ff14` only for: active tab, panel borders, dialog action buttons (Create, plug).
+- **Flat design**: no shadows anywhere, all corners square (radius 0). Icon buttons have **no background at all** (top bar glyphs + tab-bar plus, glyphs centered in the bar); all other buttons, tabs, panels and rows are flat square fills.
+- **Font**: **Spleen** pixel monospace (BSD-style license, fcambus). UI + single-view terminal: 8×16 grid → 128×31 cells. Split-view terminal: 6×12 grid → 85×44 cells, because btop needs ≥80×24 in a 512 px pane (btop `Term::get_min_size`; community-stated minimum 80×24, preferable 100×30). 8×16 in split would give only 64 cols → too small. PTY size per channel follows the pane grid (`ssh_channel_change_pty_size()`).
+- **Icons**: **Material Design Icons** (MDI, Apache 2.0, Pictogrammers) shipped as an **embedded bitmap font** (`mdi.c`, pre-generated with `lv_font_conv` from the MDI TTF — **no runtime TTF parsing**; `tiny_ttf` is only the legacy `sim/`), 20 px: split toggle = `view-split-vertical` U+F0BCC, tab-move = `arrow-left` U+F004D / `arrow-right` U+F0054, plus = `plus` U+F0415, wifi level = `wifi-strength-1..4` U+F091F/U+F0922/U+F0925/U+F0928 (RSSI buckets, §3.6), wifi-forget = `minus` U+F0374, ssh key = `key` U+F0306. MDI codepoints sit in plane 15 (U+F0000+) → label text must use **4-byte UTF-8**.
+- Deck is keyboard-only (GT911 touch exists but unused) → no touch gestures anywhere; everything also reachable via keyboard shortcuts (future).
+
+## 3. States and flows
+
+### 3.1 Boot (empty state)
+- Single mode: screen otherwise blank; bottom tab bar shows **only the plus button**.
+- Split mode active with no sessions: each pane shows blank terminal + tab bar with **only its plus button**.
+
+### 3.2 New-session flow (plus button)
+1. Click **+** in a pane → dropdown overlay opens in that pane, listing **hosts** discovered from the tailnet (online peers). Empty list → two centered hint labels instead of an empty list ("no tailnet peers yet" / "join tailnet, then reopen"); no tab, no error dialog.
+2. Select a host → deck opens the SSH connection if none exists for that host; dropdown switches to that host's **tmux sessions** (`tmux ls`). Shows "connecting…" meanwhile; on failure → error dialog, no tab, dropdown stays/closes per error.
+3. Select a tmux session → opens a **terminal tab** in the pane whose + was clicked, attaches the channel. Dropdown closes. If that tmux session is already open in another tab, the existing tab is activated instead (no second channel).
+4. **Plug button** at the bottom of the dropdown: prompts for a **new tmux session name** — a small prompt (inline in the dropdown or a small `lv_window`) where the name is typed on the physical keyboard, confirmed with Enter. Then `tmux new -A -s NAME` → new tab. Esc cancels.
+5. Same flow works per pane in split mode (each + opens its own dropdown in its pane).
+
+### 3.3 Tab behaviour
+- Click **inactive tab** → it becomes the pane's active view.
+- Click **active tab** → **closes the tab** = detach/close that tmux channel (terminal gone).
+- When the **last tab of a host** closes (across all panes) → the SSH connection to that host is dropped. While ≥1 tab remains, the connection stays.
+
+### 3.4 Split toggle
+- Icon toggles single ↔ split.
+- Tab rule: entering split → all existing tabs stay in the **left** pane, right pane starts empty (+ only); toggle-off → all open tabs merge back into one single tab bar. Nothing is closed by toggling.
+- **Active pane highlight**: in split mode the active pane gets a 3 px neon-green line at the top edge of its tab bar (= bottom of its terminal), so the green active tab visually connects to the bar. Implemented as a dedicated 3 px child object between terminal and tab bar (a border on the bar tapers at the ends and leaves gaps); on the inactive pane the line takes the terminal colour so it stays invisible while keeping the layout identical. Active pane = pane of the last opened/selected/moved tab; updated on split toggle, tab click, plus click and cross-pane tab move.
+
+### 3.5 Keyboard
+- Physical UART keyboard → LVGL `lv_group` focus routing for interactive elements (dropdown rows, tabs, buttons, the tmux-name prompt, the WiFi password field). UART wire format = 8-byte USB HID boot report (README → Keyboard); deck decodes reports to key events. No credential input — hosts are discovered from the tailnet peer table at runtime and the deck signs in with its own on-device SSH key (§3.8); the only text prompts are the new-tmux-session name and the WiFi password.
+- Future: shortcuts for tab close/switch/split toggle.
+
+### 3.6 WiFi picker (click on the WiFi symbol)
+- Dialog lists the scanned networks. Known networks show a **minus** button at the right → forget (drops the network from the known list; dialog reopens with the updated list).
+- Click a **known** network → connect attempt (top-bar SSID label updates).
+- Click an **unknown** network → **password dialog**: SSID label, password `lv_textarea` (password mode), Connect/Cancel pinned to the bottom. Connect → stores the network as known and connects.
+
+### 3.7 Device password lock (boot / wake)
+- If a device password is stored in NVS (provisioning, §3.1 wizard), every boot shows a **fullscreen lock screen** before the UI: one centered `lv_textarea` (password mode, censored `*`), nothing else — no buttons, no labels.
+- All keyboard input is consumed by the lock field (kbd overlay mode + dedicated LVGL group; the indev points at the lock group, so no UI widget or terminal can receive keys). Wrong password + Enter → the field clears; correct + Enter → the lock closes and the normal UI takes over.
+- Wake from sleep calls `ui_lock_show()` (same screen, idempotent); deep sleep reboots → the boot check covers it. The provisioning wizard takes precedence while provisioning is incomplete.
+
+### 3.8 SSH public key (top-bar key icon)
+- The deck generates an **ed25519 keypair on first use**; the private key is persisted base64 in NVS and **never leaves the deck** (`sshkey.c`; libssh authenticates in memory via `ssh_userauth_publickey` — no key file, no partition changes).
+- The top-bar **key** icon opens a centered panel: QR of the `authorized_keys` line (`ssh-ed25519 <b64> deck@<hostname>`), hint "scan to copy, then paste into ~/.ssh/authorized_keys", plus the raw line as text fallback.
+- One key per deck, used for all hosts; add it to each target host once. Regenerating the key = re-adding the pubkey everywhere.
+- Host-key verification stays **off** — tailnet membership is the safety net; no known_hosts store (explicitly not wanted).
+
+## 4. LVGL v9 widget mapping
+
+| UI element | Widget | Notes |
+|---|---|---|
+| Root / panes | `lv_screen` + `lv_obj` flex containers | Root = flex column: top bar fixed, content row (`LV_FLEX_FLOW_ROW`, split or single) flex-grow; pane = flex column: terminal `flex_grow`, tab bar fixed 40 px. |
+| Top bar | `lv_obj` + `LV_FLEX_FLOW_ROW` | Left cluster: split toggle, ◀, ▶ (`lv_button`s); right cluster: SSID `lv_label` + key icon button (§3.8) + wifi-strength glyph + voltage label; space between via flex. |
+| Tab-move arrows (◀ ▶) | `lv_button` | MDI `arrow-left`/`arrow-right` glyphs (§2). Move active tab within current view's list; at list edge → move to other view's list. Disabled/no-op in single mode at edges. |
+| WiFi status | `lv_button` (icon) + `lv_label` (SSID) | Filling symbol: MDI `wifi-strength-1..4` glyph picked from esp_wifi RSSI buckets (≥-55 dBm: 4, ≥-65: 3, ≥-75: 2, else 1), white, transparent background; click opens the WiFi picker (§3.6). |
+| WiFi picker | `lv_obj` panel + flat rows | Rows: SSID `lv_label` (click = connect if known, else password dialog) + MDI `minus` icon button at the right for known networks (forget). |
+| WiFi password | `lv_window` + `lv_textarea` (password mode) + Connect/Cancel | For unknown networks; Connect stores as known + connects; Cancel closes. Button row pinned to the bottom via a flex spacer. |
+| Battery voltage | `lv_label` | Plain voltage text at the right edge, no icon (e.g. `3.9V`; 1S pack, 3.0–4.2 V). |
+| Terminal | `lv_canvas` + custom VT100 parser | LVGL has **no** terminal widget. Canvas in PSRAM; port Lee-Stone/esp32s3-lvgl-terminal or write a subset parser (SGR colors, cursor, ?1049 alt-screen, resize). Scrollback: manual scroll offset over an offscreen buffer (canvas has no built-in scroll) — scroll keys/wheel. |
+| Tab bar | `lv_obj` + `LV_FLEX_FLOW_ROW` | One `lv_button` per tab; label `host:session`, truncated when space is tight; active tab = `LV_STATE_CHECKED` styled differently. When full → plus button hidden (§2). |
+| Tab click (switch/close) | `lv_button` `LV_EVENT_CLICKED` | Active → close tab (+ refcount logic); inactive → activate. |
+| Plus button | `lv_button` + icon | MDI `plus` glyph (§2), white, transparent background, vertically centered in the bar. Rightmost; hidden when bar is full. |
+| Split toggle | `lv_button` in top bar (left) | MDI `view-split-vertical` glyph (§2) — vertical divider reads as left/right panes. |
+| Host / tmux dropdown | `lv_window` + `lv_list` | v9 `lv_window` = floating modal panel; `lv_list` gives scrollable rows (`lv_list_btn`), no list border. Content swaps: host list → tmux session list after connect. Empty host list → centered hint labels instead of an empty list (§3.2). Tmux list: header row = back arrow (returns to host picker) + host-name label; bottom button reads `new tmux session`. |
+| Plug (new tmux session) | `lv_button` (plug icon) + name prompt (`lv_textarea` in `lv_window`) | Bottom row of the dropdown → small prompt; name typed via physical keyboard (`lv_group` focus), Enter = create, Esc = cancel. **No** `lv_keyboard` (that's the touch keypad). |
+| Connection status | small `lv_label` | "connecting…", host state in dropdown header or on tabs. |
+| Errors | `lv_message_box` | SSH failure, `tmux ls` failure. |
+
+Sizing notes: top bar 32 px, tab bar 40 px; single terminal 1024×528, each split pane 512×528. Canvas buffers sized to cell grid (e.g. 80×24 cells), allocated in PSRAM; per-channel PTY size set via `ssh_channel_change_pty_size()` when a pane's size changes (tiled views need per-channel sizes — already covered in README multi-session design).
+
+## 5. Session lifecycle (summary)
+
+```
++ → host list → SSH connect (refcount 0→1) → tmux list → session → tab (view)
+tab close → channel close → refcount−1 → 0 ⇒ ssh_disconnect
+```
+
+Keepalives per README: WG persistent-keepalive + periodic `keepalive@openssh.com` global request.
+
+## 6. Open questions
+
+(none)
+
+Resolved: one tab per tmux session, no multi-attach (corner cases avoided); split toggle keeps all tabs left / merges back on toggle-off; tab-bar overflow = hide plus button when full; top bar with split toggle + tab-move arrows + SSID/RSSI; hosts discovered at runtime from tailnet peers (online only) + deck-wide on-device SSH key (§3.8), no credential input fields; new tmux sessions: name prompted via keyboard.
+
+## 7. LVGL simulator (hardware-free UI development)
+
+Use **`sim_native/`** — it builds the *real* firmware UI, not a mock:
+
+- **`sim_native/` (primary):** headless harness compiling the actual `firmware/main/ui.c` (+ `sshmgr.c`, `term.c`, embedded fonts) against stubbed peripherals (`shim/` = FreeRTOS/esp_timer/display, `uistub/` = prov/WiFi/net). Renders one UI state per run to a PPM; no display, no SSH. Source of the spike-log screenshots.
+- **`sim/` (legacy):** the original SDL2 interactive *mock* of this document (fake tmux lists, label-mock terminal, tiny_ttf fonts). Superseded by `sim_native/`; kept for design reference + historical `shots*/`. See `sim/README.md`.
+
+`sim_native` build / screenshots:
+- Prereq: libssh static lib at `sim_native/libssh-build/src/libssh.a` — build the david-cermak mirror once (header of `sim_native/CMakeLists.txt`).
+- Build: `cmake -B build && cmake --build build -j` in `sim_native/`.
+- Screenshot: `./build/cyberdeck_sim_ui --png out.ppm [state flags]` → PPM, then `magick out.ppm out.png`. State flags (see `main_ui_sim.c` header): `--prov name,pw`, `--wifi`, `--joined`, `--paired`, `--unlock type|wrong|correct`, `--type`, `--sshkey`, `--hosts n1,n2,…`, `--dd`, `-S <seconds>`. The terminal sim (`cyberdeck_sim`) does a **real** SSH run against local sshd (test key + tmux): `--selftest` sends `echo SIM_MARKER_<n>` and scans the terminal output.
+
+Pitfalls found while building it (apply to the firmware too):
+- LVGL's `lv_conf_template.h` content is wrapped in `#if 0` — flip to `1`.
+- SDL driver headers are NOT pulled in by `lvgl.h` — include `lvgl/drivers/sdl/*.h` explicitly.
+- v9.6 has no `lv_window_create` (widget is `lv_win`); plain styled `lv_obj` panels used instead.
+- `lv_textarea_get_text()` returns a pointer into the widget's buffer — **copy before deleting the widget** (use-after-free; bit us in the prompt flow).
+- 1024×600 RGB888 snapshot buffer (~1.8 MB) exceeds LVGL's builtin pool → use `LV_STDLIB_CLIB` malloc in the sim.
+- MDI codepoints are plane 15 (U+F0000+) → 4-byte UTF-8; a 3-byte-only encoder produced invalid lead bytes and tofu boxes. Also `lv_label_set_text` buffer must hold 5 bytes (4 + NUL).
+- lv_font_conv `--format lvgl` writes **RLE-compressed** glyph bitmaps (`.bitmap_format = 1`); LVGL only decodes them with `LV_USE_FONT_COMPRESSED=1`, otherwise every glyph renders blank. Keep the flag at 1 and enable compression (sim: `sim_native/lv_conf.h`; firmware: `CONFIG_LV_USE_FONT_COMPRESSED=y`). Don't "fix" it by flipping the flag to 0 — that reads compressed bytes as plain and produces noise.
+- The default theme injects a `pad_row` (~10 px) into containers and `lv_obj_set_style_pad_all(0)` does **not** reset `pad_row`/`pad_col` — flex children end up with phantom gaps between them. Set `pad_row`/`pad_col` explicitly on flex containers.
+- Borders as decoration tapers at the ends and doesn't reach the object edges; for full-bleed accents (e.g. the active-pane line) use a dedicated child object instead.
+- Flex cross-centering (`lv_obj_set_flex_align(cont, START, CENTER, CENTER)`) centers the tallest child track in the container's *inner* box: container padding that leaves less than the child height pushes the centered track out of the bar (top bar pad 4 → 28 px button track overflowed upward). Use pad 0 (+ `pad_hor`) on fixed-height bars.
+
+Firmware-specific (IDF 6.1 / vendored LVGL 9.6.0), found during the port:
+- `lv_color_t` in v9.6 is a plain **RGB888 struct** (`uint8_t blue/green/red`) — not RGB565, no `.full` member, and C forbids `==`/`!=` on structs: compare member-wise (helper) or via a packed uint32.
+- The indev driver API changed: no `lv_indev_drv_t`/`lv_indev_drv_init`/`_register`. Use `lv_indev_create()` + `lv_indev_set_type()` + `lv_indev_set_read_cb()`; the read callback signature is `(lv_indev_t *indev, lv_indev_data_t *data)`.
+- `lv_draw_*` take **screen coordinates**; for a padded object get its content box with `lv_obj_get_content_coords()` and offset by `x1`/`y1`.
+- FreeRTOS: include `freertos/FreeRTOS.h` **before** `queue.h`/`task.h` (hard `#error` otherwise).
+- LEDC: `ledc_set_duty()`/`ledc_update_duty()` from `driver/ledc.h` — there is no `esp_ledc_*`. ADC atten enum has **no `DB_11`** in IDF 6.1 (use `DB_12`).
+- esp_wifi types are `wifi_ap_record_t` (scan + `esp_wifi_sta_get_ap_info`); `wifi_ap_info_t`/`wifi_scan_result_t` don't exist.
+- `-Werror=format-truncation` bites on `snprintf(dst, small, "%s", ptr)` where ptr can be long — use `memcpy` with a length check or a bounded copy helper.

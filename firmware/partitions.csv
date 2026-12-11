@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset,  Size, Flags
+# 16 MB flash (ESP32-S31-WROOM-3-N16R16V). App ~2-3 MB (libssh+LVGL+WiFi);
+# 8 MB factory gives headroom. No storage partition (no local FS use).
+nvs,      data, nvs,     0xc000,  0x6000,
+phy_init, data, phy,     ,        0x1000,
+factory,  app,  factory, ,        8M,

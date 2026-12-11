@@ -1,0 +1,33 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+
+/* UART keyboard input: 8-byte USB HID boot reports (see ../README.md §Keyboard).
+ * Byte 0 = modifier bitmask (LCtrl 0x01, LShift 0x02, LAlt 0x04, LGUI 0x08,
+ * RCtrl 0x10, RShift 0x20, RAlt 0x40, RGUI 0x80), byte 1 = reserved 0,
+ * bytes 2-7 = up to 6 keycodes (Usage IDs, Keyboard & Keypad page 0x07).
+ * Arrow/PgU/PgD usage IDs per HID Usage Tables v1.21: Right 0x4F, Left 0x50,
+ * Down 0x51, Up 0x52, PageUp 0x4B, PageDown 0x4E. */
+
+void kbd_start(void); /* no-op (with error log) when the RX GPIO is unset */
+
+/* Routing mode: overlay=true → keys go to the LVGL group (focus nav / text
+ * input); false → keys become terminal byte streams for the active tab. */
+void kbd_set_overlay_mode(bool overlay);
+
+/* Terminal-mode sink, called from the kbd task with each byte stream. */
+typedef void (*kbd_term_cb_t)(const uint8_t *data, int len);
+void kbd_set_term_cb(kbd_term_cb_t cb);
+
+/* Scroll sink, called from the kbd task on Shift+Up/Down/PgUp/PgDn in terminal
+ * mode. dir: -1 older (up), +1 newer (down). page: 1 = page-sized, 0 = one
+ * line. */
+typedef void (*kbd_scroll_cb_t)(int dir, int page);
+void kbd_set_scroll_cb(kbd_scroll_cb_t cb);
+
+/* Queue of LVGL key codes for the keypad indev (read by LVGL's indev task). */
+QueueHandle_t kbd_key_queue(void);

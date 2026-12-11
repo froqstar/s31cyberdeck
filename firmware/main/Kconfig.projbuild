@@ -1,0 +1,44 @@
+menu "Cyberdeck"
+
+config CYBERDECK_WIFI_SSID
+    string "Default WiFi SSID (saved as known network on first boot; empty = skip)"
+    default ""
+
+config CYBERDECK_WIFI_PASS
+    string "Default WiFi password"
+    default ""
+
+config CYBERDECK_SSH_USER
+    string "SSH user for discovered tailnet hosts"
+    default "froqstar"
+
+config CYBERDECK_PEER_PREFIX
+    string "Only list peers whose tailnet hostname starts with this (empty = all online peers)"
+    default ""
+
+config CYBERDECK_KBD_UART_NUM
+    int "Keyboard UART number"
+    default 1
+    range 0 4
+
+config CYBERDECK_KBD_UART_RX_GPIO
+    int "Keyboard UART RX GPIO (UART0 header is the console; see README TODO)"
+    default -1
+
+config CYBERDECK_BAT_ADC_GPIO
+    int "Battery ADC GPIO (BAT_ADC net; -1 = disable voltage label)"
+    default -1
+
+config CYBERDECK_TAILSCALE
+    bool "Join a tailnet via Tailscale (MicroLink)"
+    default y
+    help
+        MicroLink (ESP Component Registry: camm2325/microlink) puts this deck
+        on the tailnet: registration (auth key or interactive login), control
+        plane, NAT traversal (DISCO/STUN), DERP relay and a WireGuard data
+        plane — all inside the component. Credentials and the control plane
+        live under "MicroLink V2 Configuration" in menuconfig
+        (CONFIG_ML_TAILSCALE_AUTH_KEY, CONFIG_ML_DEVICE_NAME, CONFIG_ML_CTRL_HOST
+        for Headscale/Ionscale, CONFIG_ML_DERP_REGION).
+
+endmenu

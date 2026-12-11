@@ -1,0 +1,30 @@
+# Build outputs (regenerate: idf.py --preview build / cmake --build)
+firmware/build/
+sim/build/
+sim_native/build/
+sim_native/libssh-build/
+
+# IDF component-manager checkout (regenerate: idf.py reconfigure, pinned by dependencies.lock)
+firmware/managed_components/
+
+# Local build config — holds WiFi + Tailscale credentials; never commit
+firmware/sdkconfig
+firmware/sdkconfig.old
+
+# Legacy sim: upstream LVGL checkout + historical screenshot dumps
+sim/lvgl/
+sim/shots/
+sim/shots_v*/
+sim/shots_dark/
+
+# Render artifacts (regenerate: cyberdeck_sim_ui --png ...)
+sim_native/*.ppm
+sim_native/*.png
+
+# Hermes runtime dir — only the plans/ doc is part of the project
+.hermes/*
+!.hermes/plans/
+
+# Editor/OS cruft
+*.swp
+.DS_Store

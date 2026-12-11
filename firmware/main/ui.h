@@ -1,0 +1,29 @@
+#pragma once
+
+#include <stdbool.h>
+
+/* Build the full UI. When first-boot provisioning is required (tailnet
+ * enabled and name/password/pairing missing from NVS), the fullscreen setup
+ * wizard opens on top; ui_prov_active() then reports true and the SSH
+ * manager + MicroLink stay deferred until the wizard completes. */
+void ui_init(void);
+
+/* True while the provisioning wizard covers the screen. */
+bool ui_prov_active(void);
+
+/* Device password lock screen: fullscreen, shown while a device password is
+ * stored in NVS (prov.c) — on every boot (ui_init) and on wake from sleep via
+ * ui_lock_show() (light sleep keeps RAM; deep sleep reboots, covered by the
+ * boot check). Consumes all keyboard input until the password is confirmed
+ * with Enter; wrong passwords clear the field. Provisioning wizard takes
+ * precedence on first boot. */
+bool ui_lock_active(void);
+void ui_lock_show(void);
+
+/* Open the SSH public-key panel (QR + authorized_keys line) as a centered
+ * overlay. No-op if already open. Caller must hold the LVGL lock. */
+void ui_show_sshkey(void);
+
+/* Open the host dropdown over pane 0 as a centered overlay. No-op if a
+ * dropdown is already open. Caller must hold the LVGL lock. */
+void ui_show_host_dropdown(void);
