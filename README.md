@@ -1,176 +1,66 @@
 # S31 Cyberdeck
 
-ESP32-S31 (Guition **JC1060F570C**, 7") thin-client cyberdeck: display + DIY keyboard in, SSH out to my Linux machines. Compute stays remote — the board does only IO.
+![S31 cyberdeck UI — split tmux view](shots_final/8_split_both.png)
 
-## Goal
-- Handheld/portable deck: 7" screen, battery, instant-on.
-- Log into Linux machines over **SSH**, tunnelled via **WireGuard** for remote use; run stuff there.
-- Board = IO only (display, keyboard, network). No heavy local compute.
+ESP32-S31 (Guition **JC1060F570C**, 7") **thin-client cyberdeck**: display + DIY keyboard in, SSH out to my Linux machines. Compute stays remote — the board does only IO: instant-on, battery-powered, reachable through a tailnet.
 
-## Board: Guition JC1060F570C (`JC1060F570C_I_W_Y`)
-- **SoC** ESP32-S31NRV16 — 2× RV32 @ 320 MHz, 512 KB SRAM + 32 KB LP SRAM. **Module** ESP32-S31-WROOM-3-N16R16V: 16 MB flash + 16 MB octal PSRAM.
-- **Display**: 7.0" IPS 1024×600, 16-bit RGB565 (JD9165 / "generic RGB", timing-only, no init). PCLK **34 MHz**; H 24/160/136, V 1/23/11. Control PCLK 40 / DE 43 / HS 44 / VS 45; data 0,1,4–7,35–39,46,48–51. Backlight **GPIO52** (LEDc).
-- **Touch**: GT911, I2C0 @ `0x5d` (no INT → polled). *Deck is keyboard-only; touch unused.*
-- **Network**: WiFi 6 + BLE (ESP-Hosted RCP on hart 0); **native Ethernet EMAC + IP101GR RMII (10/100) + RJ45**.
-- **Storage**: microSD (SDMMC 4-bit, GPIO20–25).
-- **USB**: 1× FS Type-C (USB Serial/JTAG, GPIO33/34) + 1× HS OTG Type-C (USB2 host).
-- **Misc** (schematic-verified 2026-12-09): ES8389 audio + mics + NS4150 → speaker connector CN1 (4-pin); RS485 (MAX485 + J5); `BAT_ADC` + battery connector CN4 (2-pin, BAT+/BAT−); **CN2** = external power + UART0 header (MX1.25 4-pin: VIN→AO3401→USB5V_IN, UART0_TXD/RXD, GND); CN3 = I2C header (4-pin, ES_I2C_SDA/SCL); J4 = protected external header (USB5V_IN + Ao/Bo nets, SMAJ6.5CA TVS + 0.1 A PTCs — function unresolved); BOOT/RESET; RX8025T RTC + coin cell. **No 2×6 H1 GPIO header on the schematic** (earlier claim wrong; CNX lists 2× 4-pin UART — only CN2 found, second one unresolved).
-- Sources: `guitionofficial/Guition` board component; CNX article 2026-11-20.
+## What it is
 
-## Two architecture options
+- **Bare-metal firmware** — ESP-IDF 6.1.1 + FreeRTOS + LVGL 9.6 (a trimmed-Linux port was the fallback; see [design doc](docs/design.md)).
+- **Tailnet networking** — [MicroLink](https://github.com/CamM2325/microlink) (Tailscale-compatible client: WireGuard data plane, NAT traversal, DERP relay). No port-forwards, no static IPs; the deck gets its own tailnet address and reaches hosts anywhere.
+- **Runtime host discovery** — online tailnet peers populate the host pickers automatically (max 4, allowlist by hostname prefix). Nothing baked in, no filesystem, no partition changes.
+- **On-device SSH identity** — an ed25519 keypair is generated on the deck (private key in NVS, never leaves it; pubkey shown as QR / `authorized_keys` line). Public-key auth only; the tailnet is the trust boundary (host-key verification intentionally off).
+- **Multi-session terminal** — per-machine SSH session, tmux views as channels inside it (`tmux new -A -s`), tiled split view, VT100/SGR-256 emulation, reconnect with tmux state restore.
+- **First-boot wizard** — device name, WiFi, and tailnet pairing (interactive-login QR on the device itself) before anything else runs.
+- **UART keyboard** — RP2040 scans a 14×5, 70-key matrix and emits USB HID boot reports over UART; the deck needs no USB stack. Power: 1S Li-ion, reed-switch open/closed states with a switched keyboard rail (details in [design doc](docs/design.md)).
 
-### A) Trimmed Linux (`esp32-s31-linux` port)
-Boot: ROM → ESP-IDF 2nd stage → loader (hart 0, ESP-Hosted radio) → OpenSBI (hart 1) → Linux (hart 1, PSRAM). Kernel 7.3.7, Buildroot.
+## Status
 
-**All solved:** dropbear SSH client+server, kernel WireGuard (`CONFIG_WIREGUARD=m` + wireguard-tools + `S42wireguard`), wpa_supplicant WiFi, fbcon+VT terminal, USB HID keyboard.
+- ✅ Firmware builds green for `esp32s31` / IDF 6.1.1 (`cyberdeck.bin` ~2.2 MB, 74% of the 8 MB app partition free).
+- ✅ Native Linux sim of the same firmware: headless UI sim renders every screen; the SSH path self-tests end-to-end against a local sshd using the exact in-memory pubkey-auth sequence — **PASS**.
+- ⚠ On-target runtime (tailnet peer discovery, first-connect latency, NVS key round-trip, WiFi/Ethernet on the hosted radio) is **hardware-blocked** — no board attached yet.
 
-**Work — 7" board port** (~10 files, same recipe as the JC8048F550 fork): FB region 1200 KiB @ `0x50F40000`, `simple-framebuffer` 1024×600 r5g6b5, PCLK 34 MHz timings, `gpio-backlight` GPIO52, GT911 @ `0x5d`, microSD root (SDMMC 20–25), USB console; DTS + kernel fragment + defconfig + partitions + overlay.
+## Hardware
 
-**Kernel cuts** (built-in, unused): `NEW_LEDS`/WS2812, `INPUT_TOUCHSCREEN`+`GOODIX`, `BT` (+`radio_service`), netfilter/conntrack/nftables (if no local FW), `I2C` (if no RTC), `TUN`+`IP_MULTICAST`, `PSTORE` (frees 32 KiB ramoops), `LOGO`.
-**Keep:** FB/FBCON/VT, MMC/EXT4, USB+DWC2+PHY, GPIOLIB/PINCTRL, HW_RANDOM, WIREGUARD, ZRAM (tuned `ZSMALLOC_CHAIN_SIZE=4`), SERIAL_ESP32, watchdog.
+| Part | Choice |
+|---|---|
+| Board | Guition JC1060F570C — ESP32-S31NRV16 (dual RISC-V @ 320 MHz), 7" 1024×600 RGB IPS, WiFi 6 + Ethernet (IP101GR), 16 MB flash + 16 MB PSRAM |
+| Keyboard | RP2040 + 70-key 14×5 matrix (diode-less — ghosting needs 3+ held keys), HID boot reports over UART, switched 3.3 V rail |
+| Power | 1S Li-ion (~20 Wh), reed switch, IP5306 charge management |
+| Schematic | `vendor/JC1060F570C_I_W_Y-V1.0.pdf` (schematic-verified 2026-12-09) |
 
-**Keyboard:** USB → add `CONFIG_USB_HID`+`INPUT_KEYBOARD` (trivial). UART → small uinput daemon (`INPUT_UINPUT`+`INPUT_KEYBOARD`).
+## Build
 
-**RAM:** MemTotal ~10 MiB (1200 KiB FB reserved); idle MemAvailable 2.3–3.3 MiB; SSH+WG+WiFi ≈ 1 MiB class → **fits with margin**. (Korvo-1 runs a full desktop on 10.7 MiB.)
-**Tailscale: NO** (≥25 MiB RSS vs ~10 MiB total) → use WireGuard.
-**Boot:** seconds. **Power:** OK (`NO_HZ_IDLE`, backlight off).
-**Precedent:** `ZGQ-inc/esp32-s31-linux-jc8048f550` fork (5" board, hardware-verified display/touch/RTC). 7" = same recipe + the deltas above.
+```sh
+# firmware (needs ESP-IDF v6.1.1 with the esp32s31 target)
+cd firmware
+idf.py set-target esp32s31
+idf.py build          # credentials / WiFi / tailnet via menuconfig
 
-### B) Bare metal (ESP-IDF / FreeRTOS)
-**Solved:** Guition vendor component (display/touch/SD/backlight via ESP Board Manager), `esp_wifi` (native), lwIP, UART keyboard (trivial task → terminal widget).
+# native sim of the same firmware (needs libssh + an LVGL checkout)
+cd sim_native && mkdir build && cd build
+cmake .. && make
+./cyberdeck_sim --selftest
+```
 
-**Work / risks:**
-- SSH via **libssh2-esp** (mbedTLS; targets esp32/s3, **not s31-verified**; IDF-version-fragile).
-- ~~WireGuard via trombik/esp_wireguard~~ → **2026-12-10: VPN = MicroLink/Tailscale** (registry component `camm2325/microlink`; bundles its own WireGuard-lwIP data plane; plain WireGuard dropped — see Spike log 2026-12-10).
-- Build the **LVGL terminal** (VT100/escape handling around libssh2 channels).
-- USB keyboard would need a custom HID host driver (no built-in class) → **prefer UART**.
+Details: [firmware/README.md](firmware/README.md).
 
-**RAM:** app ~4–7 MiB of 16 MiB PSRAM; plenty of headroom.
-**Boot:** instant (sub-second). **Power:** best (FreeRTOS light sleep). Single purpose-built firmware.
-**Terminal widget (research 2026-12-08):** LVGL has NO built-in terminal widget (v9 widgets: label/textarea/span/canvas…) — community VT100 emulators exist (`Lee-Stone/esp32s3-lvgl-terminal` 139★, `token47/esp32s3-vt100emul`, `Mozgi512/Clientre5` SSH terminal on M5Tab5); typical coverage = scrollback + SGR colors + basic cursor, not full xterm. Hermes CLI (per `hermes_cli/main.py`): `--cli` classic line REPL w/ rich ANSI → emulatable (color yes via SGR parser → label/span; no full-screen layout); default TUI = Node/TS app (`ui-tui/`) w/ raw stdin + mouse-mode negotiation + panels → needs xterm-class emulator, skip. Plan: SSH PTY + `hermes --cli` + small ANSI parser. **Hermes TUI feasibility (addendum):** NOT on-ESP32 (Node/Ink app, no V8; JerryScript lacks Node APIs). Remote-render via SSH = possible w/ an "Ink-grade xterm subset" emulator — reqs from `ui-tui/src/lib/terminalModes.ts`: ?1049 alt-screen, SGR 16/256/24-bit (256 ok via downgrade logic), OSC 10/11 default fg/bg (skins), cursor + Ink full-frame redraws, resize; mouse modes mostly disabled at startup (ignore, except wheel→SGR mouse); bracketed-paste/focus/kitty ignored. No community project does this; multi-week build. Alternative: native LVGL gateway client (webapp on 9119) — no emulation, better UX, bigger project.
+## Repo layout
 
-**Multi-session tmux design (requirement 2026-12-09: multiple tmux sessions, single or multiple machines):** two levels — machine = one `ssh_session` (~28 KB heap), tmux view = one **channel** inside it (`ssh_channel_request_pty_size` + exec `tmux new -A -s NAME`; `-A` = attach-or-create, restores state after deep-sleep reboot+reconnect). Channels share the TCP conn — no extra auth/KEX per tmux session. Multi-machine = N sessions: task-per-session or one task via `ssh_event_add_session`/`ssh_event_dopoll` (server-example pattern). Resize = `ssh_channel_change_pty_size()` per channel (tiled views need per-channel sizes). Keepalive: libssh 0.12 has NO ServerAliveInterval → periodic `ssh_global_request(SSH_GLOBAL_REQUEST_KEEPALIVE)` or TCP keepalive + WG persistent keepalive. RAM trivial (8–10 conns ≈ 300 KB). Cost unchanged: per-channel VT emulator + session-picker UI.
+```
+firmware/      ESP-IDF app — ui.c (terminal + overlays), sshmgr.c (SSH/tmux),
+               sshkey.c (on-device identity), ml.c (tailnet + peer discovery),
+               prov.c (first-boot wizard), net.c, keyscan.c
+vendor/        board schematic + spec PDFs
+patches/       esp_wireguard IDF6 port patch (historical — VPN is MicroLink now)
+sim/           legacy LVGL UI sim (superseded by sim_native/)
+docs/          design decisions, spike log
+shots_final/   UI screenshots
+UI.md          full UI specification
+```
 
-## Keyboard (DIY)
-- **Recommended: UART.** Small MCU scans key matrix → emits **USB HID boot keyboard reports (8 B)** over UART1 (115200, 8N1) to the deck's UART header. No USB stack anywhere; OS-agnostic; keyboard MCU sleeps / wakes on key.
-  - **Wire protocol = HID boot report (decision 2026-12-09):** byte 0 = modifier bitmask (Ctrl/Shift/Alt/GUI, L+R bits), byte 1 = reserved (0), bytes 2–7 = up to 6 HID keycodes (Usage IDs, Keyboard & Keypad page 0x07; 0 = unused). RP2040 emits a report on every matrix state change; release = keycode drops out → deck side diffs consecutive reports into press/release events. Esc/Tab/Enter/arrows/PgUp/PgDn = 0x29/0x2B/0x28/0x50–0x53/0x4B/0x4E; letters/digits/punct/space direct. De-facto precedent: WCH CH9329 UART→HID keyboard bridge chip ships exactly these reports over serial (datasheet: akizukidenshi.com/goodsaffix/ch9329.pdf; format refs: electricalflux.com/learn-guides/hid-keyboard-device-usb-protocol-matrix-theory, 0xeax.com/hardware/usb/usb-hid-internals).
-  - Linux deck: ~50-line uinput daemon (`/dev/ttySx` → `/dev/uinput`; `INPUT_UINPUT`+`INPUT_KEYBOARD`): parses the 8-byte report → HID-usage→Linux-keycode table → `EV_KEY`+`EV_SYN`.
-  - Bare-metal deck: FreeRTOS task reads UART → decodes report (diff → press/release) → feeds LVGL terminal widget / `lv_group` key events.
-- **USB HID:** only if Linux + hotplug wanted (usbhid trivial; bare-metal HID-host gap; keyboard MCU must be a USB device).
-- **GPIO matrix:** eats ~10 GPIOs (scarce on the 7"); `gpio-keys` on Linux / trivial scan on bare metal.
-- **Keyboard MCU (2026-12-09, rev 2 — 14×5):** RP2040 (30 GPIO; Pico breaks out ~28) + 70-key matrix = 14 cols + 5 rows + UART TX = **20 GPIO → fits with margin**. No sleep/wake on the keyboard side: the rail switch power-cycles it (see wake note below). TCA8418 scanner (8×10=80 keys, I²C+INT) too narrow for 14-col matrix. ESP32-C3: wake=reboot, breakout pins too few. BOM: RP2040 board + 70 switches (diodes OPTIONAL — see below).
-- **Matrix diodes OPTIONAL (2026-12-09):** the 70× 1N4148 are purely **anti-ghosting**, not for wake. A ghost appears only when **3+ keys are held simultaneously in an L-pattern** (two-in-a-row + two-in-a-column sharing a corner → phantom 4th key); the diode blocks the reverse-current path. 1-key, **2-key combos (Ctrl+C, Shift+letter) and sequential chords never ghost**. Terminal/SSH deck types keys in sequence holding ≤2 → ghosting ~never → **ship a bare diode-less matrix** (simpler, all-perfboard). Keep diodes only if reliable 3+ key rollover is ever needed (gaming/emacs/vim chords). **Wake: unnecessary** — the rail switch power-cycles the keyboard (off in sleep → fresh RP2040 boot ~73 ms on wake), so drop the dormant+GPIO-wake/diode-OR-of-rows scheme; matrix = 14 cols + 5 rows + UART TX = 20 RP2040 GPIOs (rev 2, 14×5 layout).
-- **Build constraint (2026-12-09, user): all-breakout, no custom PCB.** Rail switch: discrete P-FET (AO3401-class) + gate pull-up on perfboard, or a load-switch carrier. Note **TPS22910A is a 0.9 mm CSP-4 (WCSP), NOT SOT23-5** — natively not hand-solderable, needs a carrier/breakout module; 2 A continuous, rON ~61 mΩ @ 3.3 V, **active-low** ON pin (matches the "pull-up keeps it off in deep sleep" design: pull ON up → off when GPIO floats; GPIO low → on). Electrically overkill for the <150 mA keyboard but fine. The Guition's **onboard AO3401 (Q1) is dedicated to CN2's VIN→USB5V_IN input stage (+ SMBJ6.0CA TVS D2)** — not reusable for the keyboard without cutting CN2's power path. **The 70-key matrix is the one part that can't be a breakout board** — hand-wire 70× 1N4148 + 70 switches on perfboard, or salvage a cheap commercial keyboard's existing matrix and tap its rows/cols to the Pico.
-- **Layout (rev 2, 2026-12-09 — user: 14×5):** 14×5 grid (7 cols/half), split spacebar (c7|c8 = thumb position), Cherry MX 1u, US-intl ASCII only, no F-keys, no layers. Left half faithful to standard; right half = creative nav block. 14 cols × 19.05 = 266.7 mm key field → case ~273 mm vs 181.8 mm display module (~46 mm stick-out per side); depth 5 rows = 95 mm. 62 keys + 8 blank cells (·) = 70.
-  ```
-  `    1    2    3    4    5    6  |  7    8    9    0    -    =    Bksp
-  Tab  Q    W    E    R    T    Y  |  U    I    O    P    [    ]    \
-  Esc  A    S    D    F    G    H  |  J    K    L    ;    '    Ent  ·
-  LSft Z    X    C    V    B    N  |  M    ,    .    /    PgU  ↑   PgD
-  Ctrl LSup ·    ·    ·    ·    Spc | Spc  ·    ·    ·    ←   ↓   →
-  ```
-  - Left = standard block (` 1-6 | Tab QWERTY | Esc ASDFGH | LSft ZXCVBN | Ctrl LSup); only deviations: number row splits 6/4, Caps→Esc.
-  - Right nav = bottom-right 2×3: inverted-T arrows (↑ above ↓), PgU/PgD flanking ↑. All required keys present: arrows, PgUp/PgDn, LCtrl/LSuper/LSft, Esc/Enter/Tab/Bksp, split space.
-- **TODO (schematic check 2026-12-09, partial):** backlight GPIO52 ✓ (LCD_PWM → R69 0R → MP3202 EN, R72 10K pulldown); USB OTG routing ✓ (HS port D± = USB1P1_P/N, FS = ESP_USB_P/N; both VBUS = USB5V_IN direct); battery/charge ✓ (CN4 + IP5306, 2.1 A); touch RST — schematic has TOUCH_RST/TOUCH_INT nets but the BSP yaml leaves them unused (polled) → moot for a keyboard-only deck. **Open:** keyboard UART header (CN2 = VIN + UART0; UART1 nets `TX1_1` exist on the sheet but no identified header); free RTC-domain GPIO for the reed switch.
+## Docs
 
-## Decision
-- **Lean: bare metal** IF the s31 spike passes (libssh2-esp + esp_wireguard build & run on esp32s31 / IDF ≥ 6.1) — instant-on + battery are the cyberdeck point, the vendor component makes the display trivial, UART keyboard is trivial on FreeRTOS.
-- **Fallback: trimmed Linux** — SSH/WG/terminal/keyboard all solved & verified-pattern; more effort on the board port but lower risk; boot-seconds is acceptable.
-- Decide after the spike.
-- **2026-12-08 update:** libssh2-esp fails on IDF 6.x (mbedTLS v4) — SSH is solved via **david-cermak/libssh** (server + client API, builds on s31). esp_wireguard fails as-is but **builds on s31 after a small port** (Spike log + `patches/`). → bare-metal spike passes at **build level** for both SSH and WireGuard; runtime session + tunnel verification pending hardware. Lean (bare metal) is viable again; final call pending.
-- **Decision (2026-12-09, user): bare-metal = preferred approach, currently followed.** Trimmed Linux demoted to backup / technical PoC. tmux works on both paths (server-side session; deck = SSH client + VT terminal; LVGL VT100 subset handles `tmux attach` redraws). mosh = custom MSP/UDP client work, skip unless roaming/latency hurts.
-- **2026-12-10 update (VPN):** plain WireGuard replaced by **MicroLink** (Tailscale-compatible client, `camm2325/microlink` v2.3.0, MIT + BSD-3-Clause bundled wireguard-lwip): per-device tailnet address, NAT traversal (DISCO/STUN), DERP relay, Headscale via `CONFIG_ML_CTRL_HOST` — no static peers/port-forwards. esp_wireguard port patch kept for history (`patches/`). Spike log 2026-12-10.
-
-## USB device access — decision 2026-12-09
-Goal: plug a USB gadget into the deck → usable from the host machine the deck SSHes into.
-- **Chosen: serial-only, cdc2net-style TCP bridge.** Deck enumerates the attached gadget as USB host (native CDC-ACM + CH34x/CP210x/FTDI VCP drivers, IDF component registry) and streams the byte pipe over TCP (:2329); the host side maps socket→pty (`socat`) → shows up as `/dev/ttyUSB*` → flash/console of attached boards works as if local. Model: `tostall/cdc2net` (ESP32-S3, ser2net-style raw TCP, multi-client fan-out + RFC2217 there).
-- **Dropped: generic USB/IP.** Works on the Linux-deck path (kernel `usbip_core`/`usbip_host` + `vhci_hcd` on the host, tunneled via `ssh -R 3240:localhost:3240`), but bare-metal would need a full USB/IP server ported to the S31 host stack (precedents: `pldrobot/ESP32S3-USBIP-Server`, `adafruit/esp-usbip-bridge` — ESP32-S3 only, full/low-speed, incomplete). USB/IP is chatty (every URB = a network round-trip) — wrong tool for the handheld serial use case. Revisit only if a non-serial USB device is ever needed.
-- Scope: serial bytes only (flash/console), not generic USB passthrough. Transport = the deck's network link (WiFi; Ethernet EMAC available) — no USB cable deck↔host.
-
-## Spike log
-### 2026-12-08 — SSH/WG build spike (ESP-IDF v6.1.1)
-Env: ESP-IDF v6.1.1 (`~/esp/esp-idf-v6.1.1`) + esp32 & esp32s31 toolchains (`~/.espressif`); clones in `~/esp/`. s31 target + riscv toolchain install fine.
-- **david-cermak/libssh** v0.12.2 (upstream libssh 0.12.2, LGPL-2.1, native mbedTLS v4 patch): ✅ builds clean on IDF 6.1.1 — **esp32** (`server.bin` 0x10f000) and **esp32s31** (`server.bin` 1,188,432 B). Whole library compiled incl. client API (`client.c`/`auth.c`/`kex.c`/`session.c`) → SSH *client* viable with the same component. Upstream CI green on v5.3–v6.0 + latest. Config needs: mbedTLS pthread threading, `LWIP_NETIF_API`.
-- **skuodi/libssh2_esp** v1.1.0 (libssh2-1.11.1): ❌ IDF 6.1 — `mbedtls/rsa.h: No such file or directory` (libssh2 targets mbedTLS v3; IDF 6 ships 4.1.0, legacy headers gone). Bonus rot: example pins `~1.0.0` while repo is 1.1.0 (patched `*` locally to get past it). `playmiel/libssh2_esp32` = same libssh2-1.11.1 base → same wall expected (untested).
-- **trombik/esp_wireguard** v0.9.0: ❌ as-is on IDF 6.1 (mbedTLS v3 entropy API gone + GCC15 `-Werror`; README claims only IDF v4.2–4.4) → ✅ **after a small port** (`patches/esp_wireguard-idf6-port.patch`, 3 files +14/−49): entropy/ctr_drbg → direct `esp_fill_random` (hardware RNG), `-Wno-error` for `stringop-overread`/`unterminated-string-initialization` on IDF 6, `ESP_IF_WIFI_STA` → `WIFI_IF_STA`. demo.bin **915,168 B on esp32s31**.
-- Runtime SSH session / WG tunnel: not tested (no hardware connected).
-
-### 2026-12-08 (2nd) — libssh client example (compile level)
-Wrote `examples/client` inside the david-cermak/libssh clone (upstream ships server examples only): WiFi STA → `ssh_new`/options → `ssh_connect` → `ssh_userauth_password` → channel open + `request_exec` + read loop. ✅ Builds clean on IDF 6.1.1 / **esp32s31**: `ssh_client.bin` 1,208,464 B; nm confirms the whole client path is linked (`ssh_userauth_password`, `ssh_channel_request_exec`, `ssh_channel_read_timeout`, …). Pitfalls: component needs `CONFIG_VFS_SUPPORT_TERMIOS=y` + `CONFIG_SUPPORT_TERMIOS=y` (getpass.c uses termios — server example's defaults have them); password auth = `ssh_userauth_password()` (legacy `ssh_auth_*` wrappers exist in legacy.h but legacy.c is not compiled). Runtime session still hardware-blocked. Public-key auth also wired: `ssh_userauth_publickey_auto()` + `SSH_OPTIONS_ADD_IDENTITY` (VFS path, e.g. `/sdcard/id_ed25519`; `.pub` optional — derived from the private key); component's full pki API (`ssh_pki_import_privkey_file/base64`, `ssh_pki_export_privkey_to_pubkey`) compiled + linked. Both branches compile in one build (runtime switch on the key-path config). Pitfall: IDF emits no `#define` for unselected choice/bool options — use an always-defined string switch instead.
-
-### 2026-12-08 (3rd) — server-code strip check (RAM/flash)
-Asked whether dropping the SSH server part saves RAM. It doesn't need dropping: IDF links `-ffunction-sections` + `--gc-sections` → **0 `ssh_bind_*` symbols in `ssh_client.elf`** (bind.c/bind_config.c compile but are garbage-collected; server.c partly shared with client KEX/service handling, kept only where reachable). Runtime RAM identical: server state is heap-allocated only via `ssh_bind_new()`, never called. Real size knobs are the component's Kconfig `LIBSSH_SNTRUP761`/`LIBSSH_MLKEM` post-quantum KEX — **off** by default (ML-KEM alone ≈ +80 KB). Removing bind.c from the source list = build-time only. No action needed.
-
-**Consequences:** bare-metal SSH = solved (libssh component, s31-verified build). WireGuard bare-metal = solved at **build level** via the esp_wireguard port patch (runtime tunnel unverified — no hardware). Linux path remains the fallback (kernel WG solved there). *(2026-12-10: the VPN path is superseded by MicroLink/Tailscale in the firmware — see Spike log 2026-12-10; esp_wireguard route dropped, patch kept for history.)*
-
-### 2026-12-09 — cdc2net-style USB-serial bridge (esp32s31, build level)
-Spike for the decision above: prove the USB-host-CDC → TCP chain compiles/links for s31 on IDF 6.1.1.
-- s31 support is real, not hoped-for: IDF ships `components/esp_hal_usb/esp32s31/` (DWC HAL port), `soc_caps.h` has `SOC_USB_OTG_SUPPORTED=1` + UTMI PHY, and the in-tree `examples/peripherals/usb/host/cdc` example lists **ESP32-S31** as a supported target (usb_host CI pytest parametrizes esp32s31). Registry `espressif/usb` 1.6.1 + `usb_host_cdc_acm` list esp32s31 in their targets.
-- App `~/esp/cdc2net_s31_spike` (deps = the IDF cdc example's: `usb_host_cdc_acm ^2.3`, `usb_host_ch34x_vcp ^2.2`, `usb_host_cp210x_vcp ^2.2`, `usb_host_ftdi_vcp ^2.1`): USB host lib + CDC driver install task (IDF example skeleton), VID/PID dispatch (VCP open for FTDI/CH34x/CP210x, plain `cdc_acm_host_open` otherwise), RX callback → TCP `send()`, socket `recv()` → `cdc_acm_host_data_tx_blocking()`. Single client, mutex-guarded handle swap on plug/unplug. No radio init (WiFi attach = main plan), no multi-client/RFC2217 yet.
-- ✅ **Builds green for esp32s31, first try**: `build/cdc2net_s31_spike.bin` 351,536 B (0x55d30), 66% of the 1 MiB app partition free. No source fixes needed.
-- Open (hardware-blocked / scope): runtime with a real gadget on the OTG port, radio attach (ESP-Hosted WiFi / IP101GR), host-side pty mapping script, multi-client + RFC2217 if wanted.
-
-### 2026-12-09 — libssh multi-session check (source-verified, david-cermak/libssh)
-Question: does the project's SSH lib support multiple concurrent sessions? → **API yes, examples no, RAM trivial.**
-- Sessions are independent heap objects (`ssh_new()` → opaque `ssh_session`); no global session table or cap; `ssh_init()` is mutex-protected + ref-counted. Client + server API both compiled (client example verified on s31).
-- libssh spawns **no tasks** — all work runs in the caller's task (footprint.md). Concurrency = one FreeRTOS task per session, or one task multiplexing via `ssh_event_add_session()` + `ssh_event_dopoll()` (pattern used by the server example). Per-session calls are NOT thread-safe — never touch one session from two tasks.
-- RAM: ~28 KB heap per session (transient peak ~32 KB), `ssh_init` ~2.6 KB (footprint.md, measured S3/IDF 5.5 server-side) → dozens of sessions fit in 16 MB PSRAM. mbedTLS pthread threading provides the crypto mutexes (port config `HAVE_PTHREAD=1`; README: enable pthread threading in menuconfig).
-- Bundled examples prove single-session only: server example = sequential accept→handle→free loop (1 client at a time); project's `examples/client` = single-session blocking. Multi-session = write the task/event loop yourself (easy, not out-of-the-box).
-- Deck use case needs ONE session (tmux attach) anyway; multi-session only matters for parallel connections to several machines. Runtime on s31 still hardware-blocked.
-
-### 2026-12-09 — multi-channel tmux client spike (esp32s31, build level)
-New example `~/esp/libssh/libssh/examples/multi_channel`: ONE ssh_session → TWO channels, each a tmux view (`ssh_channel_request_pty_size("xterm-256color", cols, rows)` + exec `tmux new -A -s NAME`), concurrent pump loop (`ssh_channel_read_timeout` + eof check), pty-resize demo (`ssh_channel_change_pty_size`), periodic keepalive (`ssh_global_request "keepalive@openssh.com"` — libssh has no ServerAliveInterval).
-- ✅ Builds green on IDF 6.1.1 / **esp32s31**: `multi_channel.bin` 1,213,776 B (21% of app partition free). nm confirms `ssh_channel_request_pty_size`, `ssh_channel_change_pty_size`, `ssh_channel_read_timeout`, `ssh_channel_is_eof`, `ssh_global_request`, `ssh_userauth_password` linked; `"tmux new -A -s %s"` in rodata.
-- Pitfall: `ssh_global_request` is declared in `channels.h`, which pulls in `priv.h` → needs component-internal `port/config.h` (HAVE_STRTOULL etc.) → unusable from app code. Fix: declare the prototype locally (symbol is in liblibssh.a).
-- Runtime session → hardware-blocked (like the other spikes).
-
-### 2026-12-10 — MicroLink (Tailscale) replaces plain WireGuard (esp32s31, firmware)
-Ask: fit an ESP32 Tailscale implementation into the firmware, drop plain WG. → **CamM2325/microlink** ("MicroLink") v2.3.0, ~500★, active (pushed 2026-12-08), ESP Component Registry `camm2325/microlink`. MIT; bundled wireguard-lwip is BSD-3-Clause (github.com/smartalock/wireguard-lwip).
-- **What it is:** ts2021 Noise registration (auth key or interactive login URL/QR), MapResponse control plane (long-poll), DISCO/STUN NAT traversal, DERP relay fallback, WireGuard data plane on lwIP (1280-byte tunnel MTU), peer cache in NVS, optional web config UI + tailnet OTA. Tested upstream (maintainer, Nov 2026, ESP32-S3, IDF 5.3) against Tailscale hosted / Headscale 0.29.7 / Ionscale 0.18.0 over WiFi + 4G; CI builds `basic_connect`/`cellular_connect` on **IDF v6.1.1** (esp32s3). **Beta.** Limits: IPv4-only inside the tunnel, no `--accept-routes`/exit-node use, no Tailscale SSH/Taildrop/MagicDNS, DERP region manual (`CONFIG_ML_DERP_REGION`), peer table ≤64.
-- **S31 fit checks:** WG + DISCO crypto is pure-C refc (portable to RISC-V, no mbedTLS-v3 entropy issue esp_wireguard had). `esp_driver_tsens` REQUIRES is harmless on s31 (no `SOC_TEMP_SENSOR_SUPPORTED` → empty component; microlink's only tsens user sits inside `#ifdef CONFIG_ML_ENABLE_CONFIG_HTTPD`, default off → no link refs). `esp32s31` itself is not an upstream CI target (preview).
-- **Integration (`firmware/`):** `main/ml.c` + `ml.h` glue — `microlink_init()` (config from microlink's own Kconfig: auth key, device name, DERP, STUN, DISCO, max peers) + `microlink_start()` gated on the first `IP_EVENT_STA_GOT_IP` (microlink requires WiFi up; `net.c` stays the WiFi owner); state callback logs tailnet IP, `AUTH_FAILED` hint, and the interactive-login URL (`NEEDS_LOGIN`). `CYBERDECK_WIREGUARD` stub removed → `CYBERDECK_TAILSCALE=y` (default). `sdkconfig.defaults.app`: mbedTLS CHACHA20/POLY1305/CHACHAPOLY/HKDF + lwIP socket/mbox/TCP tuning (mirrors upstream example), task WDT 30 s (TLS handshakes), `CONFIG_ML_DERP_REGION=4` (Frankfurt — nearest to Bronnzell; IDs from controlplane.tailscale.com/derpmap/default), `CONFIG_ML_NVS_MAX_PEERS=16` (24 KiB NVS shared with the known-WiFi store).
-- Build: ✅ **green on esp32s31 / IDF 6.1.1** — `cyberdeck.bin` 2,202,256 B (0x219a90; +~300 KB over the 1.9 MB pre-MicroLink image, 74% of the 8 MB app partition free). nm: `microlink_init/start/get_auth_url` + `wireguard_init` linked. One fix needed: `IP_EVENT`/`IP_EVENT_STA_GOT_IP` live in `esp_netif_types.h` on IDF 6 (not `esp_event.h`/`esp_netif_events.h`).
-- Runtime: hardware-blocked as usual. Needs a tailnet auth key (reusable) or one interactive login — `menuconfig → MicroLink V2 Configuration`; self-hosted control plane via `CONFIG_ML_CTRL_HOST` + `microlink_config_t.ctrl_noise_pubkey`.
-- **Provisioning (2026-12-10, user decision: interactive login, no baked-in key):** QR pairing on the device itself. `ml_pairing_url()` (mutex-guarded, fed from MicroLink's `NEEDS_LOGIN` state) → `ui_task` polls every 2 s → LVGL's built-in `lv_qrcode` widget (`CONFIG_LV_USE_QRCODE=y`, no extra component) renders the login URL in a centered panel (440×520, QR 400 px) while a pairing is pending; auto-dismisses once paired (keys in NVS → later boots go straight to CONNECTED). With **no saved pairing the QR re-appears on every start** (testing behavior). Serial log keeps the URL too (owner-only). **Requirement: the initial provisioning flow (next session) must include tailnet pairing** — a deck that can't join the tailnet can't reach any host. Image with the QR panel: 2,218,544 B (0x21ba30), 74% of the app partition free; nm confirms `lv_qrcode_*` + `ml_pairing_url` linked.
-
-### 2026-12-11 — SSH key provisioning + tailnet host auto-discovery (firmware)
-Ask: how does the deck reach hosts without baked-in IPs/credentials? → **runtime host discovery + on-device SSH identity** (plan `.hermes/plans/2026-12-10_220043-ssh-key-provisioning-tailnet-host-discovery.md`; no filesystem, no partition changes).
-- **Identity (`main/sshkey.c`):** ed25519 keypair generated on first use; private key exported base64 → NVS (`"sshkey"`/`"priv"`), re-imported via `ssh_pki_import_privkey_base64`; pubkey exported as an `authorized_keys` line (`ssh-ed25519 <b64> deck@<hostname>`). Private key never leaves the deck. `sshm_init` loads it (deferred while the wizard is up); the pubkey panel lazy-loads.
-- **Auth:** `ssh_userauth_publickey(session, user, ssh_key)` — in-memory, no key file, no password branch; host-key verification stays off (tailnet = trust boundary, no known_hosts store). One retry with 2 s backoff on the first connect (WireGuard on-demand handshake race, plan B5).
-- **Discovery:** Kconfig `HOST1..4_*` (+ dead `WIREGUARD` stub) removed → `CYBERDECK_SSH_USER` + `CYBERDECK_PEER_PREFIX` allowlist. `ml.c` enumerates the MicroLink peer table (online peers) → `sshm_set_hosts()`; sshmgr serves the runtime list (`sshm_host_count/get`); shared cap `SSHM_MAX_HOSTS=4` (ml.c no longer collects more than sshmgr can store). UI dropdowns consume the list unchanged; empty list → hint labels instead of an empty list (plan B4).
-- **UI:** top-bar key icon (MDI `key` U+F0306) → pubkey panel: QR of the authorized_keys line (LVGL `lv_qrcode`) + raw-line text fallback + hint "scan to copy, then paste into ~/.ssh/authorized_keys".
-- Build: ✅ green — `cyberdeck.bin` 2,222,464 B; nm: `sshkey_*`, `ssh_userauth_publickey`, `microlink_set_peer_callback`, `ml_refresh_hosts`, `lv_qrcode_*` linked.
-- Sim (`sim_native`): the terminal sim now does a **real** SSH run end-to-end — registers the localhost host via `sshm_set_hosts`, imports the test ed25519 key into libssh (uistub shim), connects to local sshd, opens tmux; `--selftest` round-trips `echo SIM_MARKER_<n>` → **PASS** (host-side validation of the in-memory pubkey-auth sequence). UI sim renders: empty-host hint, populated host list (`--hosts`), pubkey panel (`--sshkey`), all clean.
-- Runtime on tailnet (peer discovery, WG first-connect latency, NVS key round-trip across reboots on target) still hardware-blocked.
-
-## Next steps / spike (status 2026-12-09)
-1. ~~Verify libssh2-esp + esp_wireguard build on esp32s31 / IDF ≥ 6.1~~ — **done at build level** (Spike log: libssh2 ✗ → david-cermak/libssh ✓ incl. client API; esp_wireguard ✓ after port). Remaining: **runtime** SSH session + tailnet session (MicroLink, 2026-12-10) → hardware-blocked.
-2. ~~libssh client example~~ — **done at compile level**: `examples/client` in the libssh clone builds green on s31, client API linked (Spike log 2nd entry). Runtime session → hardware-blocked.
-3. ~~Pull JC1060F570C schematic/datasheet~~ — **done 2026-12-09**: vendor resource zip (guition CDN, SHA256-verified) → `vendor/JC1060F570C_I_W_Y-V1.0.pdf` (Altium, dated 2026-12-03) + `vendor/JC1060F570C_I_W_Y Specifications-EN.pdf`. Power/USB/charge/backlight analyzed (item 7). Remaining: UART1 header identity, reed pin + RTC domain, Ethernet PHY pin mapping (RMII_*/PHY_* nets present on the sheet).
-4. ~~Keyboard MCU pick~~ — **done**: RP2040 + 60-key diode matrix, switched 3.3 V rail (see Keyboard section). Prototype hardware-blocked.
-5. **S31 network stack runtime** (hardware-blocked): ESP-Hosted RCP WiFi + IP101GR EMAC Ethernet — spike proved compile only; the WG demo used plain esp32 WiFi, not the S31 hosted radio.
-6. ~~Choose OS path~~ — **decided 2026-12-09: bare-metal preferred** (user decision; Linux = backup/PoC, see Decision section).
-7. **Power plan** (design, 2026-12-09, three states): OPEN = active. CLOSED = reed → backlight off + keyboard rail off → WiFi modem-sleep + automatic light-sleep keeps connection alive (ESP-IDF v6.1 S31 sleep-modes docs: connections not maintained in sleep by default; modem-sleep + auto light-sleep maintains them; example `wifi/power_save`) + 4 h timer. Reopen ≤4 h → instant resume, state kept, no reboot, session still live (zero reconnect). 4 h timeout → deep sleep (everything off); reed → reboot ~1 s → reconnect → tmux attach for >4 h gaps. Keyboard on switched 3.3 V rail (P-FET/load switch, S31 GPIO, pull-up keeps it off in deep sleep); no keyboard sleep needed (18 GPIO: 12 cols + 5 rows + UART TX). **Rail = 3V3 (battery-backed via TLV62569, always on), NOT the 5 V rail**: the 5 V rail can be in IP5306 standby (<45 mA for 32 s) → no power to switch, and if it cuts mid-use the keyboard dies; on 3V3 the rail is always alive and the switch alone restores it at wake. The keyboard also cannot "hold the boost" — RP2040 ~0.8 mA dormant / ~20-40 mA active is below the 45 mA cutoff, and holding the boost on defeats the power saving (a 45 mA dummy load = 225 mW eats the closed-window budget). VBUS-when-needed = plug-in auto-wake + KEY pulse (N-FET across SW3); charging = output always on. **Verify on hardware that the 3V3 buck is battery-fed independent of the boost (VOUT-BAT vs VCC5V label ambiguity at the TLV62569 block) — load-bearing for the CLOSED-connected state.** Keepalives: WG persistent-keepalive + SSH ServerAliveInterval. Open: AP idle-deauth behavior + modem-sleep current (DTIM-dependent, mA-class) — measure on hardware; reed pin must be free + in RTC domain (schematic TODO #3). **Battery: 1S** (single Li-ion cell, 3.0–4.2 V, nominal 3.7 V) — 20 Wh (~5.4 Ah), cell ~100-130 g. Estimates: active ~3 W (Guition spec ~600 mA @ 5 V) → ~6-7 h; closed-connected window 0.15-0.4 Wh per 4 h (1-2%/window); deep-sleep standby weeks-months (board-overhead dominated, measure); mixed use ~2 days heavy / ~4-5 days light. Charge ~2.5–3 h @ 2.1 A (IP5306 onboard). Under 100 Wh airline limit. **5 V rail — resolved by schematic 2026-12-09 (JC1060F570C_I_W_Y-V1.0): no external boost needed.** The board is internally a power bank: **IP5306** (Injoinic; single inductor L2 1 µH; SW3 button on KEY; LED1-3 = SOC gauge) = **2.1 A Li-ion charger + 5.1 V/2.1 A boost**; battery on CN4 (2-pin BAT+/BAT−); charges via either Type-C port (both VBUS pins wired straight to **USB5V_IN** — no VBUS switch) or CN2 external VIN (AO3401 P-FET + SMAJ6.0CA TVS). 5.1 V sits inside USB 2.0's 4.75–5.25 V → the cdc2net gadget gets VBUS from the battery; TPS61200/MT3608 sourcing is moot. **IP5306 light-load cut-off:** load <45 mA for 32 s → boost off (<100 µA standby); **plugging a load in auto-wakes the boost** (phone-style) → a gadget wakes the rail even from standby; a load already present when standby was hit does NOT wake → KEY press needed. Mitigation: small N-FET across SW3 driven by an S31 GPIO pulses KEY (short press 30 ms–2 s = boost on) → software control of the 5 V rail. While charging the output is always active (power path) → VBUS alive during flash/charge. **3V3 rail:** TLV62569 buck, EN tied to its input (R23 10K → always on), fed from the **battery (VOUT-BAT) via R22** → board logic stays powered even when the IP5306 boost is in standby → deep-sleep + reed-wake plan holds; only USB VBUS dies in standby (harmless unless a gadget is attached — CLOSED+lidded flashing = edge case, use the KEY pulse). Backlight: MP3202 boost, EN ← **LCD_PWM (GPIO52)** via R69 0R, R72 10K pulldown. Charge 2.1 A CC/CV → 5.4 Ah ≈ **2.5–3 h**. Measure on hardware: per-state currents vs the 45 mA threshold; VCC5V's exact role at the TLV62569 block; MP3202 input rail; genuine IP5306 vs clone (FM5306GA standby-wake bug reported).
-8. **cdc2net-style bridge runtime** (hardware-blocked): attach a USB serial gadget to the OTG port, flash `~/esp/cdc2net_s31_spike`, verify the TCP :2329 pipe end-to-end (host side: socat pty). Blocked on hardware + radio attach config.
-9. ~~**Initial provisioning flow**~~ — **done 2026-12-10** (build-level + headless sim; hardware still blocked): fullscreen 3-page wizard on first boot while device name / password / tailnet pairing are missing from NVS (`main/prov.c`, namespace "prov"): 1/3 identity (device name + password — cleartext field, the deck's own credential kept for later logins), 2/3 WiFi (ssid + password, auto-advances once connected), 3/3 tailnet (interactive-login QR, Back/Done — Done only closes while the tailnet is joined). Name/pw/paired persist in NVS → later boots skip the wizard; `sshm_init`/`ml_init` deferred until it completes (`ui_prov_active()`). Host/auth defaults stay in Kconfig (HOST1-4). *(Superseded 2026-12-11: hosts are discovered at runtime from tailnet peers; deck-wide on-device SSH key — see Spike log 2026-12-11.)* Verified headless in `sim_native` (typed input via the keypad queue + focus nav, QR decodes to the login URL, all 3 pages + joined state).
-
-### Resuming (environment & quirks, 2026-12-08)
-- ESP-IDF **v6.1.1** at `~/esp/esp-idf-v6.1.1` (git tag v6.1.1); toolchains esp32 + esp32s31 (riscv32-esp-elf) in `~/.espressif`. More targets: `./install.sh <target>` — bare `idf_tools.py install <target>` silently installs nothing.
-- Clones: `~/esp/libssh` (david-cermak; patched via its own `install.sh`), `~/esp/libssh2_esp` + `~/esp/libssh2_esp_s31` (example yml pinned `~1.0.0` → `*`), `~/esp/esp_wireguard` (IDF6 port applied; diff saved as `patches/esp_wireguard-idf6-port.patch`).
-- Build quirks: littlefs-python wheel needs `CC=gcc` (no system clang; examples depending on joltwallet/littlefs hit this). esp32s31 builds fine with the riscv toolchain.
-- No serial device connected → nothing flashed/run on hardware yet.
-
-## References
-- `esp32-s31-linux`: github.com/annoyedmilk/esp32-s31-linux (`docs/internals.md` = memory map + measured RAM numbers)
-- 5" board fork (display/touch verified): github.com/ZGQ-inc/esp32-s31-linux-jc8048f550
-- Guition board component: github.com/guitionofficial/Guition (`components/board/guition_boards/jc1060f570c`)
-- WireGuard for IDF (dropped 2026-12-10, patch kept): github.com/trombik/esp_wireguard
-- Tailscale client for ESP32: github.com/CamM2325/microlink (registry `camm2325/microlink`); bundled WireGuard-lwIP: github.com/smartalock/wireguard-lwip
-- SSH client for IDF: github.com/skuodi/libssh2_esp (also playmiel/libssh2_esp32, GregGudenburr/libssh2_esp32) — both libssh2-1.11.1 based, blocked on IDF 6 mbedTLS v4
-- SSH server+client for IDF 6: github.com/david-cermak/libssh (component registry `david-cermak/libssh`)
-- esp_wireguard IDF 6 port patch: `patches/esp_wireguard-idf6-port.patch` (apply inside a `trombik/esp_wireguard` checkout)
-- CNX article: cnx-software.com 2026-11-20 "GUITION ESP32-S31 development kit … 7-inch … Ethernet"
-- cdc2net (bridge model): github.com/tostall/cdc2net
-- USB/IP precedents (dropped option): github.com/pldrobot/ESP32S3-USBIP-Server, github.com/adafruit/esp-usbip-bridge
-- IDF USB host CDC example (s31-supported target): `~/esp/esp-idf-v6.1.1/examples/peripherals/usb/host/cdc`
-- HID boot report format (keyboard UART wire protocol): electricalflux.com/learn-guides/hid-keyboard-device-usb-protocol-matrix-theory, 0xeax.com/hardware/usb/usb-hid-internals; UART→HID precedent (CH9329 datasheet): akizukidenshi.com/goodsaffix/ch9329.pdf
+- [docs/design.md](docs/design.md) — board details, architecture decision (bare-metal vs trimmed Linux), keyboard design, USB serial bridge decision
+- [docs/spike-log.md](docs/spike-log.md) — build/runtime spike history with measurements
+- [UI.md](UI.md) — screen-by-screen UI specification
