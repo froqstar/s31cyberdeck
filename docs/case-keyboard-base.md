@@ -57,8 +57,10 @@ P. Only the keycap protrudes above that plane: **cap top = P + 1.0 mm** (`PROTRU
 
 ## Case
 
-- Outer: 277.7 (W, X) × 129.25 (D, Y) × **23.3 mm** (base height, Z −12.3…+11.0) + 5.0 mm lid.
-  Walls 2.5 mm. Origin: X centered, Y=0 at key-field center, Z=0 at plate top (down = negative).
+- Outer: 277.7 (W, X) × **153.25** (D, Y) × **23.3 mm** (base height, Z −12.3…+11.0) + 5.0 mm lid.
+  Depth includes the 24 mm rear hinge neck (rev e); the body stays 277.7 wide, the rear neck is
+  narrowed to 267.7. Walls 2.5 mm.
+  Origin: X centered, Y=0 at key-field center, Z=0 at plate top (down = negative).
 - Well: inner face ±133.85 (X), −48.125…+48.125 (Y); recessed from P=11 down to plate top 0
   (well depth 11 mm). Border frame + palm rest flush at P=11.
 - Front strip (palm rest): bay pocket 197.6 × 19.0 mm (Y −73.125…−54.125) opens downward,
@@ -75,12 +77,36 @@ P. Only the keycap protrudes above that plane: **cap top = P + 1.0 mm** (`PROTRU
   Y −62.625 gives USB/flashing access with the case closed (raised so the USB on the bosses lines
   up; the notch clips the outboard edge of the two right bosses).
 - Rear wall: cable port 14 mm (X) × 8 mm (Z) at X 0 — deck UART/power link
-  (JC1060F570C CN2 side is MX1.25 4-pin; port is generic).
-- Bottom lid: full area, 277.7 × 129.25 × 5.0 mm, 4× M3 through Ø3.4 + counterbore Ø6.5 × 3.0
+  (JC1060F570C CN2 side is MX1.25 4-pin; port is generic). The cut runs through the solid rear neck
+  and exits the rear face (Y +77.125).
+- Bottom lid: full area, 277.7 × **153.25** × 5.0 mm (extended rearward over the hinge neck),
+  4× M3 through Ø3.4 + counterbore Ø6.5 × 3.0
   from the bottom face (M3 SHCS head 3.0 mm → flush, flat bottom). Screws M3×8 SHCS into
   heat-set inserts (pilot Ø4.1 × 7.0 deep) in 4 corner bosses Ø8.0 × 10.0 high (from floor,
   top −2.3), centers **(±134.35, −71.625)** and **(±134.35, +49.0)**, fused 2.0 mm into the two
   adjacent walls. ≥4 screws per spec.
+
+## Clamshell hinge (rev e — neck-clamp)
+
+The screen half folds **flat down over the keys** (classic clamshell). The case grows rearward (not
+wider); the whole rear is recessed **top to bottom** so the display arms drop straight down and clamp
+it — no pocket to reach into.
+
+- **Rear neck:** rear face extended from Y +53.125 to **+77.125** (`HINGE_EXT` = 24 mm). Both side
+  walls are set back **inward** by `NECK_INSET` = `ARM_T` = **5 mm** across the **full height**
+  (Z −12.3…+11), leaving a solid rear tongue **267.7 mm** wide (body stays 277.7). Depth 153.25 mm.
+  The neck is **solid** (the rev-4 hollow compartment is gone).
+- **Clamp arms:** the display's arms (5 mm thick) drop straight down alongside the neck and clamp it
+  from both sides. Because the setback runs top-to-bottom, the arms need no recess to enter — they
+  just descend into the 5 mm channel and grip the neck.
+- **Pivot holes:** a blind **Ø6.5 × 10 mm** M5 heat-set pilot in each neck **side face**
+  (axis **X**, centres **(±133.85, 65, −0.65)**), opening **outward** — visible from the side.
+  Mid-height of the base (Z = −0.65), per user spec. Nothing protrudes above P = 11.
+- **Friction hinge:** 2× M5 thumb screws (~16–20 mm knurled) pass through the display-arm knuckles
+  (Ø5.5 clearance) and thread into the inserts. The screw is the pivot pin; washers set friction.
+  The screws are inserted from the sides, heads sitting in the 5 mm setback channel.
+- **Display side (later):** arm knuckles Ø5.5 aligned to the neck pivot; arm thickness 5 mm.
+- Hardware: 2× M5 thumb screws, 2× M5 heat-set inserts, 2× M5 washers.
 
 ## Wiring route (matrix fan-out)
 
@@ -101,11 +127,15 @@ P. Only the keycap protrudes above that plane: **cap top = P + 1.0 mm** (`PROTRU
   vertical features. **The well-floor plate bridges the open interior with no row ribs** (removed
   per spec) — enable support under the plate, or accept mild sag in the plate grid between cutouts.
 - 62 cutouts + 62 reliefs + 4 pilots + 2 port notches: vertical, no support needed.
+- The rear neck is **solid** (no hollow compartment) — no bridging needed there. The cable-port
+  tunnel through it has a ceiling (~8 mm up from the floor) — enable support under it. The two
+  Ø6.5 pivot holes are blind, cut into the neck's side faces.
 - Lid prints flat, counterbores up. No supports.
 
 ## Assembly order
 
-1. Print base + lid; heat-set 4× M3 inserts into the corner bosses (from below).
+1. Print base + lid; heat-set 4× M3 inserts into the corner bosses (from below) and 2× M5 inserts
+   into the neck pivot holes (from the sides — the holes open outward).
 2. Snap 62 switches into the grid from above (base right-side up).
 3. Solder the 124 switch joints (62 × 2 pins) from below (open bottom); fan out to the Pico
    position in the front strip. (Diode-less matrix per design.md — 2-key chords never ghost.)
@@ -126,11 +156,13 @@ P. Only the keycap protrudes above that plane: **cap top = P + 1.0 mm** (`PROTRU
 - 3S pack + buck + charge management = separate electrical design (not modeled).
 - Keycaps not modeled; switches + caps sit in the well.
 
-## Model status (2026-12-12, rev 3)
+## Model status (2026-12-12, rev e — neck-clamp hinge)
 
 - `case/out/keyboard_base.stl` + `case/out/keyboard_lid.stl` built via solidcraft-cli 0.62.0
-  from `case/keyboard_base_gen.py`.
-- Verified: base bbox 277.7 × 129.25 × 23.3 mm, Z −12.3…+11.0; lid bbox 277.7 × 129.25 × 5.0,
-  Z −17.3…−12.3. 4 Pico bosses confirmed (annulus R0.8–2.5 at Z −8.3, pilot holes at the floor);
-  wire doorway open (0 material inside its volume); lid counterbores open on the bottom face.
-- Renders: `case/renders/` (top, iso, underside, Pico-pocket close-up, lid bottom).
+  from `case/keyboard_base_gen.py` (base 158 steps, lid 10 steps).
+- Verified: base bbox 277.7 × **153.25** × 23.3, Z −12.3…+11.0 (top clean — nothing above P = 11);
+  lid bbox 277.7 × **153.25** × 5.0, Z −17.3…−12.3 (extended rearward). Volume 321.2 cm³.
+- Hinge: rear neck narrowed to 267.7 mm (side walls set back 5 mm, full height top-to-bottom);
+  2× blind Ø6.5 × 10 M5 pilots in the neck side faces, centres (±133.85, 65, **−0.65** = mid-height),
+  opening outward (rims confirmed on both neck side planes); neck solid; cable port exits the rear face.
+- Renders: `case/renders/` (top, iso, under, Pico pocket, lid bottom, + hinge side/top/iso/sec).

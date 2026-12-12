@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S31 cyberdeck — keyboard base + bottom lid (solidcraft CLI).  rev 2026-12-12 (b).
+"""S31 Cyberdeck — keyboard base + bottom lid (solidcraft CLI).  rev 2026-12-12 (e — neck-clamp hinge).
 
 Geometry (user spec): keys RECESSED into the base; only the keycap protrudes
 PROTRUDE mm above a flush border + palm-rest plane; no interior ribs; low profile.
@@ -82,8 +82,21 @@ BOSS_POS = [(-BOSS_X, BOSS_YF), (BOSS_X, BOSS_YF), (-BOSS_X, BOSS_YR), (BOSS_X, 
 # ports
 USB_NOTCH_YC, USB_NOTCH_W = -62.625, 12.0     # right wall: Pico micro-USB access
 USB_NOTCH_Z0, USB_NOTCH_Z1 = FLOOR, FLOOR + 9.3   # up to -3.0: raised Pico's USB sits in it
-CABLE_PORT_XC, CABLE_PORT_W = 0.0, 14.0       # rear wall: deck UART/power cable
+CABLE_PORT_XC, CABLE_PORT_W = 0.0, 14.0       # deck UART/power cable
 CABLE_PORT_Z0, CABLE_PORT_Z1 = FLOOR, FLOOR + 8.0
+
+# neck-clamp hinge: case grows REARWARD (not wider). The rear is narrowed into a
+# tongue — both side walls set back (inward) across the FULL height. The lid arms
+# drop straight down alongside and clamp the neck from both sides; a blind M5 pivot
+# hole in the neck's side opens OUTWARD — visible from the side.
+HINGE_EXT      = 24.0                         # rear neck depth
+Y_REAR_EXT_OUT = Y_REAR_OUT + HINGE_EXT      # 77.125 new rear face
+HINGE_Y        = 65.0                         # pivot-axis Y (mid neck)
+HINGE_Z        = (FLOOR + P) / 2               # pivot at MID-HEIGHT of the base (user spec), not the top
+ARM_T          = 5.0                          # lid-arm thickness (user spec)
+NECK_INSET     = ARM_T                        # side walls set back this much -> neck/tongue
+HINGE_HOLE_R   = 3.25                         # M5 heat-set insert pilot Ø6.5
+HINGE_HOLE_D   = 10.0                         # pilot depth (blind)
 
 LID_T = 5.0
 BLANKS = {(2, 13), (4, 2), (4, 3), (4, 4), (4, 5), (4, 8), (4, 9), (4, 10)}
@@ -127,9 +140,9 @@ def key_centers():
 def base_steps():
     B = ["base"]
     s = []
-    # solid block: floor .. P, full footprint
+    # solid block: floor .. P, full footprint (extended rearward for the hinge)
     s.append(box("base", (-X_OUT_HALF, Y_FRONT_OUT, FLOOR),
-                 (2 * X_OUT_HALF, Y_REAR_OUT - Y_FRONT_OUT, P - FLOOR)))
+                 (2 * X_OUT_HALF, Y_REAR_EXT_OUT - Y_FRONT_OUT, P - FLOOR)))
     # key well: recess from P down to plate top (Z=0)
     s.append(box(corner=(-WELL_X, WELL_YF, 0.0),
                  size=(2 * WELL_X, WELL_YR - WELL_YF, P), op="cut", targets=B))
@@ -171,12 +184,34 @@ def base_steps():
                        height=PICO_BOSS_H, base=(bx, by, FLOOR)) for bx, by in PICO_BOSS_POS]
     s += pico_pilots
     s.append(combine_cut("base", pico_pilots))
-    # ports: USB notch (right wall) + deck cable port (rear wall)
+    # neck-clamp hinge: narrow the rear into a tongue — set both side walls back
+    # (inward) across the FULL height. The lid arms drop straight down alongside and
+    # clamp the neck from both sides (no recess to reach into).
+    NECK_HALF = X_OUT_HALF - NECK_INSET
+    neck_cut = []
+    for sx in (1, -1):
+        nx0, nx1 = sorted((sx * NECK_HALF, sx * X_OUT_HALF))
+        neck_cut.append(box(f"neck_{sx}", (nx0, Y_REAR_OUT, FLOOR),
+                            (nx1 - nx0, Y_REAR_EXT_OUT - Y_REAR_OUT, P - FLOOR)))
+    s += neck_cut
+    s.append(combine_cut("base", neck_cut))
+    # blind M5 pivot hole in the neck's side, opening OUTWARD (visible from the side)
+    hinge_tools = []
+    for sx in (1, -1):
+        x_side  = sx * NECK_HALF                    # neck side face X
+        x_blind = x_side - sx * HINGE_HOLE_D        # pilot blind end X
+        hx0, hx1 = sorted((x_side, x_blind))
+        hinge_tools.append(cyl(f"hhole_{sx}", radius=HINGE_HOLE_R, height=HINGE_HOLE_D,
+                               base=(hx0, HINGE_Y, HINGE_Z), axis="X"))
+    s += hinge_tools
+    s.append(combine_cut("base", hinge_tools))
+    # ports: USB notch (right wall) + deck cable port (rear wall, exiting the
+    # rear face through the solid hinge neck)
     s.append(box(corner=(X_IN_HALF - 0.5, USB_NOTCH_YC - USB_NOTCH_W / 2, USB_NOTCH_Z0),
                  size=(WALL + 1.0, USB_NOTCH_W, USB_NOTCH_Z1 - USB_NOTCH_Z0),
                  op="cut", targets=B))
     s.append(box(corner=(CABLE_PORT_XC - CABLE_PORT_W / 2, Y_REAR_IN - 0.5, CABLE_PORT_Z0),
-                 size=(CABLE_PORT_W, WALL + 1.0, CABLE_PORT_Z1 - CABLE_PORT_Z0),
+                 size=(CABLE_PORT_W, Y_REAR_EXT_OUT - Y_REAR_IN + 1.0, CABLE_PORT_Z1 - CABLE_PORT_Z0),
                  op="cut", targets=B))
     # corner bosses for the lid screws (fused into the two adjacent walls)
     for bx, by in BOSS_POS:
@@ -192,7 +227,7 @@ def base_steps():
 # ---------------- lid ----------------
 def lid_steps():
     s = [box("lid", (-X_OUT_HALF, Y_FRONT_OUT, FLOOR - LID_T),
-             (2 * X_OUT_HALF, Y_REAR_OUT - Y_FRONT_OUT, LID_T))]
+             (2 * X_OUT_HALF, Y_REAR_EXT_OUT - Y_FRONT_OUT, LID_T))]
     tools = []
     for bx, by in BOSS_POS:
         tools.append(cyl(f"th_{bx:g}_{by:g}", radius=1.7, height=LID_T + 1.0,
