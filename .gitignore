@@ -21,6 +21,9 @@ sim/shots_dark/
 sim_native/*.ppm
 sim_native/*.png
 
+# CAD outputs (regenerate: python3 case/keyboard_base_gen.py + solidcraft-cli run)
+case/out/
+
 # Hermes runtime dir — only the plans/ doc is part of the project
 .hermes/*
 !.hermes/plans/
