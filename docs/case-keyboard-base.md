@@ -1,7 +1,8 @@
 # Keyboard base case — requirements & model
 
 Part 1 of the deck enclosure: the keyboard base (switch grid + battery + RP2040).
-Display/compute enclosure is a separate part (later). Model: `case/keyboard_base_gen.py`
+Display/compute enclosure is a separate part — see `case-display-lid.md` (rev 3 modelled
+2026-12-13). Model: `case/keyboard_base_gen.py`
 (one Python generator → solidcraft JSON steps → `case/out/*.stl`). Never hand-edit the JSON.
 
 ## Component inputs (sourced)
@@ -79,8 +80,9 @@ P. Only the keycap protrudes above that plane: **cap top = P + 1.0 mm** (`PROTRU
 - Rear wall: cable port 14 mm (X) × 8 mm (Z) at X 0 — deck UART/power link
   (JC1060F570C CN2 side is MX1.25 4-pin; port is generic). The cut runs through the solid rear neck
   and exits the rear face (Y +77.125).
-- Bottom lid: full area, 277.7 × **153.25** × 5.0 mm (extended rearward over the hinge neck),
-  4× M3 through Ø3.4 + counterbore Ø6.5 × 3.0
+- Bottom lid: 277.7 × **129.25** × 5.0 mm — **stops at the neck front (Y=53.125)**, not extended
+  over the hinge neck: the neck is solid (no cavity to close under it), and stopping here lets the
+  display lid's rear corners swing free when it tilts back. 4× M3 through Ø3.4 + counterbore Ø6.5 × 3.0
   from the bottom face (M3 SHCS head 3.0 mm → flush, flat bottom). Screws M3×8 SHCS into
   heat-set inserts (pilot Ø4.1 × 7.0 deep) in 4 corner bosses Ø8.0 × 10.0 high (from floor,
   top −2.3), centers **(±134.35, −71.625)** and **(±134.35, +49.0)**, fused 2.0 mm into the two
@@ -96,6 +98,11 @@ it — no pocket to reach into.
   walls are set back **inward** by `NECK_INSET` = `ARM_T` = **5 mm** across the **full height**
   (Z −12.3…+11), leaving a solid rear tongue **267.7 mm** wide (body stays 277.7). Depth 153.25 mm.
   The neck is **solid** (the rev-4 hollow compartment is gone).
+- **Rear-top relief (2026-12-13):** the tongue's rear-top edge is chamfered **10 mm** at 45°
+  (`NECK_CHAMFER`, across the full 267.7 width) — the corner (Y 77.125, Z 11) is cut back along the
+  line Z = 78.125 − Y, from (Y 67.125, Z 11) down to (Y 77.125, Z 1). This lets the display lid's
+  lower-rear corner clear the neck when it tilts back — it is what opens the typing posture to
+  ~96.75° (verified sweep, see `case-display-lid.md`).
 - **Clamp arms:** the display's arms (5 mm thick) drop straight down alongside the neck and clamp it
   from both sides. Because the setback runs top-to-bottom, the arms need no recess to enter — they
   just descend into the 5 mm channel and grip the neck.
@@ -156,13 +163,18 @@ it — no pocket to reach into.
 - 3S pack + buck + charge management = separate electrical design (not modeled).
 - Keycaps not modeled; switches + caps sit in the well.
 
-## Model status (2026-12-12, rev e — neck-clamp hinge)
+## Model status (2026-12-13, rev e + neck relief)
 
 - `case/out/keyboard_base.stl` + `case/out/keyboard_lid.stl` built via solidcraft-cli 0.62.0
-  from `case/keyboard_base_gen.py` (base 158 steps, lid 10 steps).
+  from `case/keyboard_base_gen.py` (base 159 steps, lid 10 steps).
 - Verified: base bbox 277.7 × **153.25** × 23.3, Z −12.3…+11.0 (top clean — nothing above P = 11);
-  lid bbox 277.7 × **153.25** × 5.0, Z −17.3…−12.3 (extended rearward). Volume 321.2 cm³.
+  volume **307.8 cm³**. Bottom lid bbox 277.7 × **129.25** × 5.0, Z −17.3…−12.3 (stops at the neck
+  front Y=53.125); volume **179.0 cm³**. Both single closed bodies, no open bodies skipped.
 - Hinge: rear neck narrowed to 267.7 mm (side walls set back 5 mm, full height top-to-bottom);
-  2× blind Ø6.5 × 10 M5 pilots in the neck side faces, centres (±133.85, 65, **−0.65** = mid-height),
-  opening outward (rims confirmed on both neck side planes); neck solid; cable port exits the rear face.
-- Renders: `case/renders/` (top, iso, under, Pico pocket, lid bottom, + hinge side/top/iso/sec).
+  2× blind Ø6.5 × 10 M5 pilots in the neck side faces, centres (±133.85, 65, **−0.65**, mid-height),
+  opening outward; neck solid; cable port exits the rear face.
+- **Neck rear-top relief:** 10 mm 45° chamfer across the tongue's rear-top edge (facet points on the
+  line Z = 78.125 − Y confirmed on the STL). This is what lets the display lid tilt back to ~96.75°
+  (verified sweep, see `case-display-lid.md`).
+- Renders: `case/renders/` — `base_rearA.png` (rev e + neck relief, rear-top chamfer visible),
+  plus older top/iso/under/Pico-pocket/lid-bottom and hinge side/top/iso/sec views.

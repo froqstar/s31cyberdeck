@@ -97,6 +97,7 @@ ARM_T          = 5.0                          # lid-arm thickness (user spec)
 NECK_INSET     = ARM_T                        # side walls set back this much -> neck/tongue
 HINGE_HOLE_R   = 3.25                         # M5 heat-set insert pilot Ø6.5
 HINGE_HOLE_D   = 10.0                         # pilot depth (blind)
+NECK_CHAMFER   = 10.0                         # neck rear-top relief -> wide tilt-back
 
 LID_T = 5.0
 BLANKS = {(2, 13), (4, 2), (4, 3), (4, 4), (4, 5), (4, 8), (4, 9), (4, 10)}
@@ -195,6 +196,11 @@ def base_steps():
                             (nx1 - nx0, Y_REAR_EXT_OUT - Y_REAR_OUT, P - FLOOR)))
     s += neck_cut
     s.append(combine_cut("base", neck_cut))
+    # neck rear-top relief: chamfer the tongue's rear-top edge so the display's
+    # lower-rear corner clears the neck when the lid tilts back (wide opening).
+    s.append(step("solid.chamfer",
+                  edges=[[0.0, Y_REAR_EXT_OUT, P]], distance=NECK_CHAMFER,
+                  body="base", tangent_chain=True))
     # blind M5 pivot hole in the neck's side, opening OUTWARD (visible from the side)
     hinge_tools = []
     for sx in (1, -1):
@@ -226,8 +232,11 @@ def base_steps():
 
 # ---------------- lid ----------------
 def lid_steps():
+    # bottom lid stops at the neck front (Y_REAR_OUT): the neck is a solid
+    # tongue, so there is no cavity to close under it, and clearing it lets the
+    # lid's rear corners swing free when the display tilts back (wide opening).
     s = [box("lid", (-X_OUT_HALF, Y_FRONT_OUT, FLOOR - LID_T),
-             (2 * X_OUT_HALF, Y_REAR_EXT_OUT - Y_FRONT_OUT, LID_T))]
+             (2 * X_OUT_HALF, Y_REAR_OUT - Y_FRONT_OUT, LID_T))]
     tools = []
     for bx, by in BOSS_POS:
         tools.append(cyl(f"th_{bx:g}_{by:g}", radius=1.7, height=LID_T + 1.0,
