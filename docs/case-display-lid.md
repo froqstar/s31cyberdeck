@@ -24,6 +24,10 @@ top), so the lid sits above the base: underside **Z=12.5** — snug, 0.5 mm abov
 
 ## Component inputs (sourced)
 
+> **Note (2026-12-14):** Guition's resources package carries a **structure diagram with all
+> display dimensions** — grab it and cross-check/extend the inputs below (mounting holes,
+> stack heights, connector keep-outs). Not in `vendor/` yet.
+
 | Component | Dimension | Value | Source |
 |---|---|---|---|
 | JC1060F570C module | outline | **181.80 × 113.72 mm** | vendor spec sheet `vendor/JC1060F570C_I_W_Y Specifications-EN.pdf`, Product parameters |
