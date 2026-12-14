@@ -1,8 +1,9 @@
 /* Board display bring-up for JC1060F570C (ESP32-S31).
  * Pattern: Guition board_init example + their LVGL example (display.c),
- * trimmed to this board: generic RGB panel, no touch (keyboard-only deck),
- * no audio/SD init. Backlight = LEDC channel 1 (board yaml: gpio 52, 10-bit,
- * 20 kHz), duty 0 by default → we raise it to full here. */
+ * trimmed to this board: generic RGB panel + GT911 touch (I2C), no audio/SD
+ * init. Backlight = LEDC channel 1 (board yaml: gpio 52, 10-bit, 20 kHz),
+ * duty 40% by default. Touch -> LVGL pointer indev (buttons/tabs/text fields
+ * clickable; keyboard still the text-input path). */
 
 #include <string.h>
 
@@ -57,11 +58,25 @@ esp_err_t display_init(void)
     }
     ESP_RETURN_ON_ERROR(esp_lv_adapter_start(), TAG, "adapter start");
 
-    /* Backlight on: BMGR configured LEDC ch1 per the board yaml; raise duty. */
+    /* Backlight on: BMGR configured LEDC ch1 per the board yaml. Duty 40%
+     * (409/1023, 10-bit) — full duty adds load on a USB-only supply. */
     if (esp_board_manager_check_name("lcd_brightness")) {
         ESP_RETURN_ON_ERROR(esp_board_manager_init_device_by_name("lcd_brightness"), TAG, "backlight init");
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 1023); /* 10-bit */
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 409); /* 40% of 1023 */
         ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+    }
+
+    /* Touch: GT911 over I2C (BMGR device lcd_touch) -> LVGL pointer indev.
+     * Controller range == panel range (1024x600), so scale is 1:1. No INT
+     * GPIO -> the adapter polls the controller on every LVGL scan. */
+    if (esp_board_manager_check_name("lcd_touch")) {
+        ESP_RETURN_ON_ERROR(esp_board_manager_init_device_by_name("lcd_touch"), TAG, "touch init");
+        dev_lcd_touch_handles_t *tp = NULL;
+        ESP_RETURN_ON_ERROR(esp_board_manager_get_device_handle("lcd_touch", (void **)&tp), TAG, "touch handles");
+        ESP_RETURN_ON_FALSE(tp && tp->touch_handle, ESP_ERR_INVALID_STATE, TAG, "touch not ready");
+        esp_lv_adapter_touch_config_t tc = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(s_disp, tp->touch_handle);
+        ESP_RETURN_ON_FALSE(esp_lv_adapter_register_touch(&tc), ESP_ERR_NO_MEM, TAG, "touch indev");
+        ESP_LOGI(TAG, "touch indev registered");
     }
 
     ESP_LOGI(TAG, "display up: %dx%d rgb565", lcd_cfg->lcd_width, lcd_cfg->lcd_height);

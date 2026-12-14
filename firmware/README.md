@@ -43,7 +43,19 @@ dropdown. Build green, `cyberdeck.bin` 2,222,464 B.
 Verified headless in `sim_native` (locked / typed / wrong / unlocked;
 empty/populated host dropdown; pubkey panel; real SSH selftest against local
 sshd + tmux) + build green. Remaining warnings are non-blocking (LVGL
-`lv_obj_add_flag` → `lv_obj_set_hidden`, `lv_list` → flex column). Not yet flashed/run on hardware.
+`lv_obj_add_flag` → `lv_obj_set_hidden`, `lv_list` → flex column). 2026-12-14:
+**first hardware run** (JC1060F570C attached, ESP-IDF 6.1.1): two boot blockers
+fixed — `net.c` never created the default event loop (`esp_event_handler_instance_register`
+→ `ESP_ERR_INVALID_STATE` → abort loop), and the `sys_evt` task stack
+(IDF default 2304) overflowed in `on_wifi_event` → `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=6144`.
+Backlight default lowered to 40% (duty 409/1023). Board now boots clean: WiFi
+idle (no network configured), `display up 1024x600 rgb565`, first-boot wizard
+rendering. **Touch wired 2026-12-14**: BMGR `lcd_touch` (GT911, I2C 0xba,
+polling — no INT GPIO) → `esp_lv_adapter_register_touch`; buttons/tabs/dropdown
+rows use `LV_EVENT_CLICKED`, textareas focus on click — verified working on
+hardware. Non-fatal: LVGL full-screen buffer alloc fails → adapter falls back
+to allocated buffers; keyboard RX GPIO still unresolved. USB-only power drops
+off the bus intermittently — battery/powered hub advised.
 
 ## Configuration
 
