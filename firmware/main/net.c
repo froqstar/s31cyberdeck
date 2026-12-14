@@ -231,6 +231,7 @@ esp_err_t net_init(void)
         known_add_or_update(CONFIG_CYBERDECK_WIFI_SSID, CONFIG_CYBERDECK_WIFI_PASS);
     }
 
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(esp_netif_init());
     wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_RETURN_ON_ERROR(esp_wifi_init(&wcfg), TAG, "wifi init");

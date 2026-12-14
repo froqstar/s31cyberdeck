@@ -29,6 +29,10 @@ CONFIG_ML_DERP_REGION=4
 # Small tailnet: shrink the NVS peer cache (24 KiB NVS partition is shared
 # with the known-WiFi store; 16 peers ≈ 1.5 KiB blob).
 CONFIG_ML_NVS_MAX_PEERS=16
+# sys_evt (default event loop) task stack: the WiFi event handlers here run
+# deep chains (esp_wifi_connect etc.); IDF default 2304 overflowed on first
+# hardware boot (stack protection fault in on_wifi_event).
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=6144
 # QR widget for the tailnet pairing panel (LVGL built-in).
 CONFIG_LV_USE_QRCODE=y
 # mdi.c (lv_font_conv --format lvgl) uses RLE-compressed glyph bitmaps
