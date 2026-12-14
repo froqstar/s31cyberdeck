@@ -53,9 +53,10 @@ idle (no network configured), `display up 1024x600 rgb565`, first-boot wizard
 rendering. **Touch wired 2026-12-14**: BMGR `lcd_touch` (GT911, I2C 0xba,
 polling — no INT GPIO) → `esp_lv_adapter_register_touch`; buttons/tabs/dropdown
 rows use `LV_EVENT_CLICKED`, textareas focus on click — verified working on
-hardware. Non-fatal: LVGL full-screen buffer alloc fails → adapter falls back
-to allocated buffers; keyboard RX GPIO still unresolved. USB-only power drops
-off the bus intermittently — battery/powered hub advised.
+hardware. Non-fatal: LVGL full-screen buffer alloc failed under the default
+TRIPLE_PARTIAL (1.2 MB internal-RAM partial buffer) → now DOUBLE_FULL (panel
+FBs as draw buffers), no fallback; keyboard RX GPIO still unresolved.
+USB-only power drops off the bus intermittently — battery/powered hub advised.
 
 ## Configuration
 
