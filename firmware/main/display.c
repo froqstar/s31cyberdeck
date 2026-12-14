@@ -47,6 +47,10 @@ esp_err_t display_init(void)
                                                  ESP_LV_ADAPTER_ROTATE_0);
     dc.profile.use_psram = true;
     dc.profile.buffer_height = lcd_cfg->lcd_height;
+    /* Panel has 3 FBs (board yaml); DOUBLE_FULL draws straight into two panel
+     * FBs — no separate partial draw buffer, so the internal-RAM alloc the
+     * default TRIPLE_PARTIAL needs (1.2 MB at full height) can't fail. */
+    dc.tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_FULL;
 
     esp_lv_adapter_config_t ac = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     ac.stack_in_psram = false;
