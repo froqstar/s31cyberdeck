@@ -24,9 +24,21 @@
  * objects mid-render (segfault). */
 #include <pthread.h>
 static pthread_mutex_t g_lvgl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_lvgl_once = PTHREAD_ONCE_INIT;
+/* Recursive: ui_init holds the lock around ui_lock_show(), which takes it
+ * again — the device adapter lock is recursive too. */
+static void g_lvgl_lock_init(void)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_lvgl_lock, &a);
+    pthread_mutexattr_destroy(&a);
+}
 bool lvgl_display_lock(int timeout_ms)
 {
     (void)timeout_ms;
+    pthread_once(&g_lvgl_once, g_lvgl_lock_init);
     return pthread_mutex_lock(&g_lvgl_lock) == 0;
 }
 void lvgl_display_unlock(void) { pthread_mutex_unlock(&g_lvgl_lock); }
@@ -60,6 +72,12 @@ int net_scan_results(const char **ssids, int *rssis, bool *known, int max)
 }
 const char *net_current_ssid(void) { return g_wifi_up ? "sim-wifi" : ""; }
 int net_current_rssi(void) { return g_wifi_up ? -42 : INT_MIN; }
+void net_current_ip(char *buf, int len)
+{
+    if (len > 0) {
+        snprintf(buf, (size_t)len, "%s", g_wifi_up ? "192.168.4.11" : "");
+    }
+}
 esp_err_t net_connect(const char *ssid, const char *pass)
 {
     (void)ssid; (void)pass;

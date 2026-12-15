@@ -98,6 +98,7 @@ add_executable(cyberdeck_sim_ui
     ${MAIN_DIR}/fonts/spleen16.c
     ${MAIN_DIR}/fonts/spleen12.c
     ${MAIN_DIR}/fonts/mdi.c
+    ${MAIN_DIR}/fonts/mdi_big.c
     ${SIM_DIR}/shim/shim.c
     ${SIM_DIR}/uistub/stub.c
     ${SIM_DIR}/main_ui_sim.c
