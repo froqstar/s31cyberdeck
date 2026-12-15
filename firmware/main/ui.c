@@ -148,11 +148,20 @@ static lv_font_t *term_font(int p)
 
 static void term_grid(int p, int *cols, int *rows)
 {
+    /* Rows from the ACTUAL termbox height — constant arithmetic (VER - bars)
+     * drifted from the real flex layout (content came out 557, not 568) and
+     * overshot: the last line hid behind the tab bar. Height is
+     * split-independent, so measuring is safe even mid-toggle. Width stays
+     * constant-based: pane width only changes on the split toggle, whose
+     * relayout has not run yet at this point. */
     const lv_font_t *f = term_font(p);
     lv_font_glyph_dsc_t d;
     lv_font_get_glyph_dsc(f, &d, 'M', 'M');
-    *cols = (split_mode ? HOR / 2 : HOR) / (d.adv_w > 0 ? d.adv_w : 8);
-    *rows = (VER - TOPBAR_H - TABBAR_H) / lv_font_get_line_height(f);
+    int cw = d.adv_w > 0 ? d.adv_w : 8;
+    int lh = lv_font_get_line_height(f);
+    *cols = (split_mode ? HOR / 2 : HOR) / cw;
+    int h = lv_obj_get_height(termbox[p]);
+    *rows = h > 0 ? h / lh : (VER - TOPBAR_H - TABBAR_H - 3) / lh;
 }
 
 /* ---- widget helpers (flat: square corners, no shadows) ---- */
