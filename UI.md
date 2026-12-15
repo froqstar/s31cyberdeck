@@ -66,7 +66,7 @@ Single view (1024×600)              Split view (2× 512×600)
 
 ### 3.5 Keyboard
 - Physical UART keyboard → LVGL `lv_group` focus routing for interactive elements (dropdown rows, tabs, buttons, the tmux-name prompt, the WiFi password field). UART wire format = 8-byte USB HID boot report (README → Keyboard); deck decodes reports to key events. No credential input — hosts are discovered from the tailnet peer table at runtime and the deck signs in with its own on-device SSH key (§3.8); the only text prompts are the new-tmux-session name and the WiFi password.
-- Future: shortcuts for tab close/switch/split toggle.
+- Future: shortcuts for tab close/switch/split toggle; **brightness control in the top bar** (backlight LEDC duty); **delete tmux session** from the tmux session picker (`tmux kill-session`); **non-tmux (plain) SSH sessions** alongside tmux views; **ESP32 CPU utilization** in the top bar.
 
 ### 3.6 WiFi picker (click on the WiFi symbol)
 - Dialog lists the scanned networks. Known networks show a **minus** button at the right → forget (drops the network from the known list; dialog reopens with the updated list).
