@@ -78,7 +78,13 @@ L2 connection: the default STA netif was never created (`esp_netif_init` only
 inits the layer) → no DHCP → no IP → no GOT_IP; `esp_netif_create_default_wifi_sta()`
 (now before `esp_wifi_init`) fixes it — verified: `got IP` 3.2 s after boot.
 Verified: boot clean, keyboard types without repeats, WiFi reconnect ~400 ms,
-DHCP/IP up.
+DHCP/IP up. 2026-12-15 (tailnet): join panicked at WG netif bring-up —
+IDF 6.1 `netif_callback_fn` reads `netif->state` as `esp_netif_t`
+(microlink#48, open upstream); workaround `CONFIG_LWIP_PPP_SUPPORT=y`
+flips `LWIP_ESP_NETIF_DATA=1` → callback skips the WG netif. Verified:
+deck joined tailnet (100.105.115.66, 11 peers, WG handshakes direct+DERP),
+wizard completed, ed25519 identity generated. Drop the workaround when
+microlink ships a fix.
 
 ## Configuration
 

@@ -19,3 +19,10 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # USB HID keyboard (boot protocol) on the HS OTG port until the RP2040
 # UART keyboard exists (CYBERDECK_KBD_SOURCE choice; UART = default).
 CONFIG_CYBERDECK_KBD_SOURCE_USB=y
+
+# Workaround for CamM2325/microlink#48: IDF 6.1's netif_callback_fn reads
+# netif->state as esp_netif_t → panic when microlink's WG netif comes up.
+# PPP support flips LWIP_ESP_NETIF_DATA=1 (esp_netif keeps its pointer in
+# client data — NULL for the WG netif → callback skipped). Drop once
+# upstream ships a fix.
+CONFIG_LWIP_PPP_SUPPORT=y
