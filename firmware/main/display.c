@@ -47,10 +47,12 @@ esp_err_t display_init(void)
                                                  ESP_LV_ADAPTER_ROTATE_0);
     dc.profile.use_psram = true;
     dc.profile.buffer_height = lcd_cfg->lcd_height;
-    /* Panel has 3 FBs (board yaml); DOUBLE_FULL draws straight into two panel
-     * FBs — no separate partial draw buffer, so the internal-RAM alloc the
-     * default TRIPLE_PARTIAL needs (1.2 MB at full height) can't fail. */
-    dc.tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_FULL;
+    /* DOUBLE_DIRECT: render only dirty regions in place into the back panel FB
+     * (PSRAM, scanned out directly by the RGB DMA — bounce_buffer_size_px=0),
+     * flip on vsync. No full-screen re-render (DOUBLE_FULL/FULL cost ~340 ms
+     * software render/frame, lvgl ~92% core0 during btop) and no strip→FB copy
+     * (DOUBLE_PARTIAL corrupts: copy races the scanout). */
+    dc.tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_DIRECT;
 
     esp_lv_adapter_config_t ac = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     ac.stack_in_psram = false;
