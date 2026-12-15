@@ -6,7 +6,7 @@ Bare-metal path (ESP-IDF + LVGL v9, 1024×600 landscape). Deck = IO only; all wo
 
 | Concept | Meaning |
 |---|---|
-| **Host** | Remote machine **discovered at runtime** from the tailnet peer table (online peers only, optional `CONFIG_CYBERDECK_PEER_PREFIX` allowlist). One SSH user for all hosts (`CONFIG_CYBERDECK_SSH_USER`); the deck signs in with its own on-device ed25519 key (§3.8). No credential input fields; the host list changes with tailnet membership, not re-flash. |
+| **Host** | Remote machine **discovered at runtime** from the tailnet peer table (online peers only, optional `CONFIG_CYBERDECK_PEER_PREFIX` allowlist). Shown by **short hostname** (tailnet domain stripped, e.g. `host` not `host.tailnet.ts.net`); SSH connects by VPN IP. One SSH user for all hosts (`CONFIG_CYBERDECK_SSH_USER`); the deck signs in with its own on-device ed25519 key (§3.8). No credential input fields; the host list changes with tailnet membership, not re-flash. |
 | **SSH connection** | One libssh session per host. Ref-counted: lives as long as ≥1 open tmux view references it. |
 | **Tmux view** | One `ssh_channel` inside a host's SSH connection running `tmux new -A -s NAME` (attach-or-create). **One tab per tmux session** — multi-attach not allowed (see §6). |
 | **Tab** | One tmux view shown in one pane's tab bar. |

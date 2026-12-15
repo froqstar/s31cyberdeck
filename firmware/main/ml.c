@@ -66,7 +66,13 @@ static void ml_refresh_hosts(microlink_t *ml)
             continue;
         }
         ssh_host_t *h = &hosts[n];
-        snprintf(h->name, sizeof(h->name), "%s", pi.hostname);
+        /* Display name = short hostname: peers arrive as "host.tailnet.ts.net"
+         * and the UI only shows "host". SSH connects by VPN IP, so this is
+         * display-only. */
+        const char *dot = strchr(pi.hostname, '.');
+        snprintf(h->name, sizeof(h->name), "%.*s",
+                 dot ? (int)(dot - pi.hostname) : (int)strlen(pi.hostname),
+                 pi.hostname);
         char ip[16];
         microlink_ip_to_str(pi.vpn_ip, ip);
         snprintf(h->addr, sizeof(h->addr), "%s", ip);
