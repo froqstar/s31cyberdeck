@@ -760,63 +760,65 @@ static int box_dirs(uint16_t cp)
     }
 }
 
-/* Paint a rect into a glyph bitmap (bounds-clipped, 0-based coords). */
-static void gfill(lv_draw_buf_t *b, int x1, int y1, int x2, int y2, lv_color_t c)
+static void fill_rect(lv_layer_t *layer, int x1, int y1, int x2, int y2, lv_color_t c)
 {
-    int w = b->header.w, h = b->header.h;
-    uint8_t *px = b->data;
-    for (int y = y1; y <= y2; y++) {
-        if (y < 0 || y >= h) continue;
-        lv_color_t *row = (lv_color_t *)(px + (size_t)y * b->header.stride);
-        for (int x = x1; x <= x2; x++) {
-            if (x < 0 || x >= w) continue;
-            row[x] = c;
-        }
-    }
+    lv_draw_rect_dsc_t rd;
+    lv_draw_rect_dsc_init(&rd);
+    rd.bg_color = c;
+    rd.bg_opa = LV_OPA_COVER;
+    rd.radius = 0;
+    lv_area_t a = { .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2 };
+    lv_draw_rect(layer, &rd, &a);
 }
 
-/* Render one procedural glyph into a cw x lh RGB565 bitmap. */
-static void render_procedural(uint16_t ch, int cw, int lh, lv_color_t fg, lv_draw_buf_t *b)
+static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
+                                  int x, int y, uint16_t ch, lv_color_t fg)
 {
+    int cw = t->char_w, lh = t->line_h;
+    int left = ox + x * cw;
+    int top = oy + y * lh;
+    int right = left + cw;
+    int bottom = top + lh;
     int thick = lh >= 12 ? 2 : 1;
 
     if (ch >= 0x2500 && ch <= 0x257f) {
         int dirs = box_dirs(ch);
         if (!dirs) return;
-        int cx = cw / 2, cy = lh / 2;
-        if (dirs & 1) gfill(b, cx - thick / 2, 0, cx + thick / 2, cy, fg);     /* up */
-        if (dirs & 2) gfill(b, cx - thick / 2, cy, cw - 1, lh - 1, fg);        /* down */
-        if (dirs & 4) gfill(b, 0, cy - thick / 2, cx, cy + thick / 2, fg);     /* left */
-        if (dirs & 8) gfill(b, cx, cy - thick / 2, cw - 1, cy + thick / 2, fg); /* right */
+        int cx = left + cw / 2;
+        int cy = top + lh / 2;
+        if (dirs & 1) fill_rect(layer, cx - thick / 2, top, cx + thick / 2, cy, fg);    /* up */
+        if (dirs & 2) fill_rect(layer, cx - thick / 2, cy, cx + thick / 2, bottom, fg); /* down */
+        if (dirs & 4) fill_rect(layer, left, cy - thick / 2, cx, cy + thick / 2, fg);   /* left */
+        if (dirs & 8) fill_rect(layer, cx, cy - thick / 2, right, cy + thick / 2, fg);  /* right */
         return;
     }
 
     /* block elements */
     if (ch == 0x2588) {                              /* █ full block */
-        gfill(b, 0, 0, cw - 1, lh - 1, fg);
+        fill_rect(layer, left, top, right, bottom, fg);
     } else if (ch == 0x2580) {                       /* ▀ upper half */
-        gfill(b, 0, 0, cw - 1, lh / 2, fg);
+        fill_rect(layer, left, top, right, top + lh / 2, fg);
     } else if (ch == 0x2584) {                       /* ▄ lower half */
-        gfill(b, 0, lh / 2, cw - 1, lh - 1, fg);
+        fill_rect(layer, left, top + lh / 2, right, bottom, fg);
     } else if (ch == 0x258c) {                       /* ▌ left half */
-        gfill(b, 0, 0, cw / 2, lh - 1, fg);
+        fill_rect(layer, left, top, left + cw / 2, bottom, fg);
     } else if (ch == 0x2590 || ch == 0x2595) {       /* ▐ ▕ right half */
-        gfill(b, cw / 2, 0, cw - 1, lh - 1, fg);
+        fill_rect(layer, left + cw / 2, top, right, bottom, fg);
     } else if (ch >= 0x2581 && ch <= 0x2587) {       /* ▁▂▃▄▅▆▇ bottom n/8 */
         int n = ch - 0x2580;
         int h = lh * n / 8;
-        gfill(b, 0, lh - h, cw - 1, lh - 1, fg);
+        fill_rect(layer, left, bottom - h, right, bottom, fg);
     } else if (ch >= 0x2591 && ch <= 0x2593) {       /* ░▒▓ shades: dot grid */
         int dens = ch - 0x2590; /* 1=light 2=medium 3=dark */
         int bs = 2;
         int idx = 0;
-        for (int yy = 0; yy < lh; yy += bs) {
-            for (int xx = 0; xx < cw; xx += bs) {
+        for (int yy = top; yy < bottom; yy += bs) {
+            for (int xx = left; xx < right; xx += bs) {
                 bool fill;
                 if (dens == 2) fill = (idx % 2) == 0;      /* ~50% checkerboard */
                 else if (dens == 1) fill = (idx % 4) == 0; /* ~25% */
                 else fill = (idx % 4) != 0;                 /* ~75% */
-                if (fill) gfill(b, xx, yy, xx + bs - 1, yy + bs - 1, fg);
+                if (fill) fill_rect(layer, xx, yy, xx + bs - 1, yy + bs - 1, fg);
                 idx++;
             }
         }
@@ -827,58 +829,58 @@ static void render_procedural(uint16_t ch, int cw, int lh, lv_color_t fg, lv_dra
         static const uint8_t colx[8] = { 0, 0, 0, 1, 1, 1, 0, 1 };
         static const uint8_t rowy[8] = { 0, 1, 2, 0, 1, 2, 3, 3 };
         int d = lh >= 12 ? 2 : 1;
-        for (int bb = 0; bb < 8; bb++) {
-            if (bits & (1 << bb)) {
-                int px = colx[bb] ? cw * 3 / 4 : cw / 4;
-                int py = lh * (2 * rowy[bb] + 1) / 8;
-                gfill(b, px - d, py - d, px + d, py + d, fg);
+        for (int b = 0; b < 8; b++) {
+            if (bits & (1 << b)) {
+                int px = left + (colx[b] ? cw * 3 / 4 : cw / 4);
+                int py = top + lh * (2 * rowy[b] + 1) / 8;
+                fill_rect(layer, px - d, py - d, px + d, py + d, fg);
             }
         }
         return;
     }
     /* ■ black square */
     if (ch == 0x25a0) {
-        gfill(b, 1, 1, cw - 2, lh - 2, fg);
+        fill_rect(layer, left + 1, top + 1, right - 1, bottom - 1, fg);
         return;
     }
     /* ▲ ▼ triangles */
     if (ch == 0x25b2 || ch == 0x25bc) {
         bool up = (ch == 0x25b2);
-        int cx = cw / 2;
-        for (int yy = 0; yy < lh; yy++) {
-            int t = yy * 255 / (lh > 0 ? lh : 1); /* 0 top .. 255 bottom */
+        int cx = left + cw / 2;
+        for (int yy = top; yy < bottom; yy++) {
+            int t = (yy - top) * 255 / (lh > 0 ? lh : 1); /* 0 top .. 255 bottom */
             int frac = up ? t : 255 - t;
             int hw = cw * frac / 510;
-            gfill(b, cx - hw, yy, cx + hw, yy, fg);
+            fill_rect(layer, cx - hw, yy, cx + hw, yy, fg);
         }
         return;
     }
     /* ° degree: small circle near the top */
     if (ch == 0x00b0) {
         int r = lh / 6; if (r < 2) r = 2;
-        int cx = cw / 2, cy = r + 1;
+        int cx = left + cw / 2, cy = top + r + 1;
         for (int dy = -r; dy <= r; dy++) {
             int n = r * r - dy * dy, w = 0;
             while ((w + 1) * (w + 1) <= n) w++;
-            gfill(b, cx - w, cy + dy, cx + w, cy + dy, fg);
+            fill_rect(layer, cx - w, cy + dy, cx + w, cy + dy, fg);
         }
         return;
     }
     /* ← ↑ → ↓ arrows: shaft + triangular head */
     if (ch >= 0x2190 && ch <= 0x2193) {
-        int cx = cw / 2, cy = lh / 2;
+        int cx = left + cw / 2, cy = top + lh / 2;
         int dir = ch - 0x2190; /* 0=left 1=up 2=right 3=down */
         int head = (cw < lh ? cw : lh) / 3; if (head < 3) head = 3;
-        if (dir == 0)      gfill(b, 0, cy - thick / 2, cw - 1 - head, cy + thick / 2, fg);
-        else if (dir == 2) gfill(b, head, cy - thick / 2, cw - 1, cy + thick / 2, fg);
-        else if (dir == 1) gfill(b, cx - thick / 2, head, cx + thick / 2, lh - 1, fg);
-        else               gfill(b, cx - thick / 2, 0, cx + thick / 2, lh - 1 - head, fg);
+        if (dir == 0)      fill_rect(layer, left, cy - thick / 2, right - head, cy + thick / 2, fg);
+        else if (dir == 2) fill_rect(layer, left + head, cy - thick / 2, right, cy + thick / 2, fg);
+        else if (dir == 1) fill_rect(layer, cx - thick / 2, top + head, cx + thick / 2, bottom, fg);
+        else               fill_rect(layer, cx - thick / 2, top, cx + thick / 2, bottom - head, fg);
         for (int i = 0; i < head; i++) {
             int hw;
-            if (dir == 0)      { hw = lh * i / (2 * head); gfill(b, i, cy - hw, i, cy + hw, fg); }
-            else if (dir == 2) { hw = lh * i / (2 * head); gfill(b, cw - 1 - i, cy - hw, cw - 1 - i, cy + hw, fg); }
-            else if (dir == 1) { hw = cw * i / (2 * head); gfill(b, cx - hw, i, cx + hw, i, fg); }
-            else               { hw = cw * i / (2 * head); gfill(b, cx - hw, lh - 1 - i, cx + hw, lh - 1 - i, fg); }
+            if (dir == 0)      { hw = lh * i / (2 * head); fill_rect(layer, left + i, cy - hw, left + i, cy + hw, fg); }
+            else if (dir == 2) { hw = lh * i / (2 * head); fill_rect(layer, right - 1 - i, cy - hw, right - 1 - i, cy + hw, fg); }
+            else if (dir == 1) { hw = cw * i / (2 * head); fill_rect(layer, cx - hw, top + i, cx + hw, top + i, fg); }
+            else               { hw = cw * i / (2 * head); fill_rect(layer, cx - hw, bottom - 1 - i, cx + hw, bottom - 1 - i, fg); }
         }
         return;
     }
@@ -898,8 +900,8 @@ static void render_procedural(uint16_t ch, int cw, int lh, lv_color_t fg, lv_dra
             };
             int bh = lh / 2;
             int bw = cw / 2 + 1;
-            int sx = cw - bw; if (sx < 0) sx = 0;
-            int sy = 1;
+            int sx = left + cw - bw; if (sx < left) sx = left;
+            int sy = top + 1;
             for (int r = 0; r < 5; r++) {
                 uint8_t rb = gd[dg][r];
                 for (int c = 0; c < 3; c++) {
@@ -908,7 +910,7 @@ static void render_procedural(uint16_t ch, int cw, int lh, lv_color_t fg, lv_dra
                         int y1 = sy + r * bh / 5, y2 = sy + (r + 1) * bh / 5 - 1;
                         if (x2 < x1) x2 = x1;
                         if (y2 < y1) y2 = y1;
-                        gfill(b, x1, y1, x2, y2, fg);
+                        fill_rect(layer, x1, y1, x2, y2, fg);
                     }
                 }
             }
@@ -917,92 +919,17 @@ static void render_procedural(uint16_t ch, int cw, int lh, lv_color_t fg, lv_dra
     }
     /* ↵ return: shaft down, turn left, left-pointing arrowhead */
     if (ch == 0x21b5) {
-        int sx = cw * 3 / 4;
-        int by = lh * 2 / 3;
-        gfill(b, sx - thick / 2, 1, sx + thick / 2, by, fg);
-        gfill(b, 1, by - thick / 2, sx, by + thick / 2, fg);
+        int sx = left + cw * 3 / 4;
+        int by = top + lh * 2 / 3;
+        fill_rect(layer, sx - thick / 2, top + 1, sx + thick / 2, by, fg);
+        fill_rect(layer, left + 1, by - thick / 2, sx, by + thick / 2, fg);
         int ah = lh / 4; if (ah < 2) ah = 2;
         for (int i = 0; i < ah; i++) {
-            gfill(b, 1 + i, by - i, 1 + i, by + i, fg);
+            fill_rect(layer, left + 1 + i, by - i, left + 1 + i, by + i, fg);
         }
         return;
     }
     /* quadrant / other block elements: not drawn */
-}
-
-/* Bitmap glyph cache: each (glyph, color, cell size) rendered once, then
- * blitted with one lv_draw_image call instead of up to 8 lv_draw_rect calls
- * per glyph (btop meters/borders are glyph-heavy). */
-typedef struct {
-    uint16_t ch;
-    lv_color_t fg;
-    int cw, lh;
-    lv_draw_buf_t *buf;
-} glyph_cache_entry_t;
-
-#define GLYPH_CACHE_MAX 384
-#define GLYPH_CELL_W 16
-#define GLYPH_CELL_H 24
-#define GLYPH_CELL_BYTES (GLYPH_CELL_W * GLYPH_CELL_H * 2)
-static glyph_cache_entry_t s_gcache[GLYPH_CACHE_MAX];
-static uint32_t s_gcache_n;
-
-/* Glyph bitmap cache: each (glyph, color, cell size) rendered once into a
- * fixed PSRAM arena slot, then blitted with one lv_draw_image call instead of
- * up to 8 lv_draw_rect calls per glyph (btop meters/borders are glyph-heavy).
- * Arena, not lv_draw_buf_create: per-glyph malloc/free churn of tiny blocks
- * deterministically faults tlsf on this build — one allocation up front, none
- * per frame, and no heap fragmentation from thousands of tiny allocs. */
-static lv_draw_buf_t *s_arena_bufs;
-static uint8_t *s_arena_px;
-
-static void draw_glyph_cached(lv_layer_t *layer, int ox, int oy, term_t *t,
-                              int x, int y, uint16_t ch, lv_color_t fg)
-{
-    int cw = t->char_w, lh = t->line_h;
-    lv_draw_buf_t *buf = NULL;
-    for (uint32_t i = 0; i < s_gcache_n; i++) {
-        if (s_gcache[i].ch == ch && s_gcache[i].cw == cw && s_gcache[i].lh == lh &&
-                lv_color_eq(s_gcache[i].fg, fg)) {
-            buf = s_gcache[i].buf;
-            break;
-        }
-    }
-    if (!buf) {
-        if (!s_arena_bufs) {
-            s_arena_bufs = heap_caps_calloc(GLYPH_CACHE_MAX, sizeof(lv_draw_buf_t), MALLOC_CAP_SPIRAM);
-            s_arena_px = heap_caps_calloc(GLYPH_CACHE_MAX, GLYPH_CELL_BYTES, MALLOC_CAP_SPIRAM);
-            if (!s_arena_bufs || !s_arena_px) return;
-        }
-        if (s_gcache_n >= GLYPH_CACHE_MAX) return; /* arena full: glyph not drawn */
-        uint32_t idx = s_gcache_n++;
-        buf = &s_arena_bufs[idx];
-        lv_draw_buf_init(buf, GLYPH_CELL_W, GLYPH_CELL_H, LV_COLOR_FORMAT_RGB565,
-                         GLYPH_CELL_W * 2, (void *)(s_arena_px + (size_t)idx * GLYPH_CELL_BYTES),
-                         GLYPH_CELL_BYTES);
-        render_procedural(ch, cw, lh, fg, buf);
-        s_gcache[idx] = (glyph_cache_entry_t){ ch, fg, cw, lh, buf };
-    }
-
-    lv_image_dsc_t img;
-    memset(&img, 0, sizeof(img));
-    img.header.w = cw;
-    img.header.h = lh;
-    img.header.stride = (uint32_t)cw * 2;
-    img.header.cf = LV_COLOR_FORMAT_RGB565;
-    img.header.magic = LV_IMAGE_HEADER_MAGIC;
-    img.data_size = (uint32_t)cw * 2 * lh;
-    img.data = buf->data;
-    lv_draw_image_dsc_t id;
-    lv_draw_image_dsc_init(&id);
-    id.src = &img;
-    lv_area_t a = {
-        .x1 = ox + x * cw,
-        .y1 = oy + y * lh,
-        .x2 = ox + x * cw + cw - 1,
-        .y2 = oy + y * lh + lh - 1,
-    };
-    lv_draw_image(layer, &id, &a);
 }
 
 static void term_draw_cb(lv_event_t *e)
@@ -1056,7 +983,7 @@ static void term_draw_cb(lv_event_t *e)
                 if (!color_eq(bg, t->bg_def)) {
                     draw_cell_bg(layer, ox, oy, t, x, y, 1, bg);
                 }
-                draw_glyph_cached(layer, ox, oy, t, x, y, c->ch, fg);
+                draw_procedural_glyph(layer, ox, oy, t, x, y, c->ch, fg);
                 x++;
                 continue;
             }
