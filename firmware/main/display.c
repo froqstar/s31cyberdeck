@@ -55,7 +55,11 @@ esp_err_t display_init(void)
     dc.tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_DIRECT;
 
     esp_lv_adapter_config_t ac = ESP_LV_ADAPTER_DEFAULT_CONFIG();
-    ac.stack_in_psram = false;
+    /* 16 KB in PSRAM: the lv_draw_image path (glyph bitmap cache) overflows
+     * the 8 KB internal default — overflow corrupts adjacent heap (tlsf
+     * crash on btop load). Adapter falls back to internal if PSRAM is short. */
+    ac.stack_in_psram = true;
+    ac.task_stack_size = 16 * 1024;
     ESP_RETURN_ON_ERROR(esp_lv_adapter_init(&ac), TAG, "adapter init");
     s_disp = esp_lv_adapter_register_display(&dc);
     if (!s_disp) {
