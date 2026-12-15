@@ -630,11 +630,33 @@ static void dd_plug_cb(lv_event_t *e)
     open_prompt(dd_hi, dd_pane);
 }
 
+static void dd_hosts_close_cb(lv_event_t *e)
+{
+    (void)e;
+    close_dd();
+}
+
 static void open_host_dropdown(int p)
 {
     dd_pane = p;
     dd_state = DD_HOSTS;
     dd_win = make_panel(320, 320);
+    lv_obj_set_flex_flow(dd_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(dd_win, 8, 0);
+    /* header row: back arrow (closes) + title — same pattern as the wifi /
+     * ssh key panels; without it the picker had no way to leave. */
+    lv_obj_t *hdr = lv_obj_create(dd_win);
+    lv_obj_set_width(hdr, LV_PCT(100));
+    lv_obj_set_height(hdr, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hdr, 0, 0);
+    lv_obj_set_style_pad_all(hdr, 0, 0);
+    lv_obj_t *back = mk_icon_btn(hdr, MDI_ARROW_LEFT, C_BTN, C_FG, dd_hosts_close_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
+    lv_obj_t *title = mk_label(hdr, "hosts");
+    lv_obj_set_flex_grow(title, 1);
+    lv_obj_set_style_align(title, LV_ALIGN_LEFT_MID, 0);
     int n = sshm_host_count();
     if (n == 0) {
         /* No tailnet peers yet: hint instead of an empty list (plan B4). */
@@ -643,10 +665,14 @@ static void open_host_dropdown(int p)
         lv_obj_align(l1, LV_ALIGN_CENTER, 0, -14);
         lv_obj_align(l2, LV_ALIGN_CENTER, 0, 10);
         set_overlay(true);
+        if (grp) {
+            lv_group_focus_obj(back);
+        }
         return;
     }
     lv_obj_t *list = lv_list_create(dd_win);
-    lv_obj_set_size(list, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_width(list, LV_PCT(100));
+    lv_obj_set_flex_grow(list, 1);
     style_list(list);
     lv_obj_t *first = NULL;
     for (int i = 0; i < n; i++) {
@@ -1699,6 +1725,11 @@ static void indev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 
 static void build_ui(void)
 {
+    /* LVGL's default theme paints the screen white; the rounded panel
+     * corners then show white slivers. Force the screen black. */
+    lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(lv_screen_active(), LV_OPA_COVER, 0);
+
     root = lv_obj_create(lv_screen_active());
     lv_obj_set_size(root, HOR, VER);
     lv_obj_set_style_pad_all(root, 0, 0);
