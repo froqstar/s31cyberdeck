@@ -14,6 +14,7 @@ int net_scan_results(const char **ssids, int *rssis, bool *known, int max);
 
 const char *net_current_ssid(void); /* "" when not connected */
 int net_current_rssi(void);         /* dBm; INT_MIN when not connected */
+void net_current_ip(char *buf, int len); /* STA (LAN) IPv4, "" when none */
 
 /* Connect to `ssid` (store as known network; `pass` NULL = use stored one). */
 esp_err_t net_connect(const char *ssid, const char *pass);

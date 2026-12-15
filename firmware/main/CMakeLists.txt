@@ -12,6 +12,7 @@ idf_component_register(
         "sshkey.c"
         "ui.c"
         "fonts/mdi.c"
+        "fonts/mdi_big.c"
         "fonts/spleen16.c"
         "fonts/spleen12.c"
     INCLUDE_DIRS "."

@@ -31,10 +31,12 @@
 extern const lv_font_t font_spleen16;
 extern const lv_font_t font_spleen12;
 extern const lv_font_t font_mdi;
+extern const lv_font_t font_mdi_big;
 
 #define HOR 1024
 #define VER 600
 #define TOPBAR_H 32
+#define TB_ICON_DY 0 /* top-bar glyph nudge; set per panel calibration */
 #define TABBAR_H 40
 #define TAB_CAP 6 /* per pane; plus button hidden when reached */
 #define MAX_TABS (2 * TAB_CAP)
@@ -143,6 +145,10 @@ static lv_font_t *icons_font(void)
 {
     return (lv_font_t *)&font_mdi;
 }
+static lv_font_t *icons_font_big(void)
+{
+    return (lv_font_t *)&font_mdi_big;
+}
 static lv_font_t *term_font(int p)
 {
     return (split_mode) ? (lv_font_t *)&font_spleen12 : ui_font();
@@ -203,8 +209,8 @@ static lv_obj_t *mk_btn(lv_obj_t *parent, const char *s, lv_color_t bg, lv_color
     return b;
 }
 
-static lv_obj_t *mk_icon_btn(lv_obj_t *parent, uint32_t cp, lv_color_t bg, lv_color_t fg,
-                             lv_event_cb_t cb, void *data, int pad)
+static lv_obj_t *mk_icon_btn_f(lv_obj_t *parent, uint32_t cp, lv_color_t bg, lv_color_t fg,
+                               lv_event_cb_t cb, void *data, int pad, const lv_font_t *font)
 {
     lv_obj_t *b = lv_button_create(parent);
     lv_obj_set_style_bg_color(b, bg, 0);
@@ -216,7 +222,7 @@ static lv_obj_t *mk_icon_btn(lv_obj_t *parent, uint32_t cp, lv_color_t bg, lv_co
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, txt);
     lv_obj_set_style_text_color(l, fg, 0);
-    lv_obj_set_style_text_font(l, icons_font(), 0);
+    lv_obj_set_style_text_font(l, font, 0);
     lv_obj_center(l);
     if (cb) {
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, data);
@@ -225,6 +231,19 @@ static lv_obj_t *mk_icon_btn(lv_obj_t *parent, uint32_t cp, lv_color_t bg, lv_co
         lv_group_add_obj(grp, b);
     }
     return b;
+}
+
+static lv_obj_t *mk_icon_btn(lv_obj_t *parent, uint32_t cp, lv_color_t bg, lv_color_t fg,
+                             lv_event_cb_t cb, void *data, int pad)
+{
+    return mk_icon_btn_f(parent, cp, bg, fg, cb, data, pad, icons_font());
+}
+
+/* Top-bar variant: 1.5× glyphs (font_mdi_big), same padding. */
+static lv_obj_t *mk_icon_btn_big(lv_obj_t *parent, uint32_t cp, lv_color_t bg, lv_color_t fg,
+                                 lv_event_cb_t cb, void *data, int pad)
+{
+    return mk_icon_btn_f(parent, cp, bg, fg, cb, data, pad, icons_font_big());
 }
 
 static void style_list(lv_obj_t *list)
@@ -328,7 +347,7 @@ static void rebuild_bar(int p)
     }
     if (count < TAB_CAP) { /* plus hidden when bar is full */
         lv_obj_t *plus =
-            mk_icon_btn(bar[p], MDI_PLUS, C_BTN, C_FG, plus_click_cb, (void *)(intptr_t)p, 4);
+            mk_icon_btn_big(bar[p], MDI_PLUS, C_BTN, C_FG, plus_click_cb, (void *)(intptr_t)p, 4);
         lv_obj_set_style_bg_opa(plus, LV_OPA_TRANSP, 0);
         lv_obj_set_style_align(plus, LV_ALIGN_CENTER, 0);
     }
@@ -1683,7 +1702,19 @@ static void refresh_topbar(void)
 {
     if (ssid_lbl) {
         const char *ssid = net_current_ssid();
-        lv_label_set_text(ssid_lbl, (ssid && *ssid) ? ssid : "--");
+        char buf[56]; /* ssid(32) + '/' + ip(15) + NUL */
+        if (ssid && *ssid) {
+            char ip[16];
+            net_current_ip(ip, sizeof(ip));
+            if (ip[0]) {
+                snprintf(buf, sizeof(buf), "%s/%s", ssid, ip);
+            } else {
+                snprintf(buf, sizeof(buf), "%s", ssid);
+            }
+        } else {
+            snprintf(buf, sizeof(buf), "--");
+        }
+        lv_label_set_text(ssid_lbl, buf);
     }
     if (wifi_icon_lbl) {
         char txt[8];
@@ -1769,9 +1800,9 @@ static void build_ui(void)
                           LV_FLEX_ALIGN_CENTER);
 
     lv_obj_t *tb_btns[3];
-    tb_btns[0] = mk_icon_btn(topbar, MDI_VIEW_SPLIT_V, C_BTN, C_FG, split_toggle_cb, NULL, 4);
-    tb_btns[1] = mk_icon_btn(topbar, MDI_ARROW_LEFT, C_BTN, C_FG, arrow_left_cb, NULL, 4);
-    tb_btns[2] = mk_icon_btn(topbar, MDI_ARROW_RIGHT, C_BTN, C_FG, arrow_right_cb, NULL, 4);
+    tb_btns[0] = mk_icon_btn_big(topbar, MDI_VIEW_SPLIT_V, C_BTN, C_FG, split_toggle_cb, NULL, 4);
+    tb_btns[1] = mk_icon_btn_big(topbar, MDI_ARROW_LEFT, C_BTN, C_FG, arrow_left_cb, NULL, 4);
+    tb_btns[2] = mk_icon_btn_big(topbar, MDI_ARROW_RIGHT, C_BTN, C_FG, arrow_right_cb, NULL, 4);
     /* flat: top-bar icon buttons have no background at all */
     for (int i = 0; i < 3; i++) {
         lv_obj_set_style_bg_opa(tb_btns[i], LV_OPA_TRANSP, 0);
@@ -1784,13 +1815,19 @@ static void build_ui(void)
     lv_obj_set_style_border_width(spacer, 0, 0);
     lv_obj_set_style_pad_all(spacer, 0, 0);
 
-    ssid_lbl = mk_label(topbar, "--");
-    lv_obj_t *key_btn = mk_icon_btn(topbar, MDI_KEY, C_BTN, C_FG, sshkey_open_cb, NULL, 4);
+    lv_obj_t *key_btn = mk_icon_btn_big(topbar, MDI_KEY, C_BTN, C_FG, sshkey_open_cb, NULL, 4);
     lv_obj_set_style_bg_opa(key_btn, LV_OPA_TRANSP, 0);
-    lv_obj_t *wifi_btn = mk_icon_btn(topbar, wifi_cp(), C_BTN, C_FG, wifi_open_cb, NULL, 4);
+    ssid_lbl = mk_label(topbar, "--");
+    lv_obj_t *wifi_btn = mk_icon_btn_big(topbar, wifi_cp(), C_BTN, C_FG, wifi_open_cb, NULL, 4);
     lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
     /* keep the icon label for periodic refresh */
     wifi_icon_lbl = lv_obj_get_child(wifi_btn, 0);
+    /* nudge the top-bar glyphs down (they render ~2px high on the panel) */
+    for (int i = 0; i < 3; i++) {
+        lv_obj_align(lv_obj_get_child(tb_btns[i], 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
+    }
+    lv_obj_align(lv_obj_get_child(key_btn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
+    lv_obj_align(lv_obj_get_child(wifi_btn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     int mv = net_battery_mv();
     char vb[16];
     if (mv >= 0) {
