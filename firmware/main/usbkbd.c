@@ -22,7 +22,10 @@
 
 static const char *TAG = "usbkbd";
 
-#define USBKBD_TASK_STACK 4096
+/* 8 KB: the key path runs queue_cmd → ensure_task → xTaskCreate (+ ESP_LOGE
+ * failure path) straight in this task's context; 4 KB overflowed the HW stack
+ * guard on the first ensure_task that actually created a task. */
+#define USBKBD_TASK_STACK 8192
 
 static void usbkbd_iface_cb(hid_host_device_handle_t handle,
                             const hid_host_interface_event_t event, void *arg)

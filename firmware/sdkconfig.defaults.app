@@ -38,3 +38,6 @@ CONFIG_LV_USE_QRCODE=y
 # mdi.c (lv_font_conv --format lvgl) uses RLE-compressed glyph bitmaps
 # (.bitmap_format = 1); without this LVGL refuses the glyphs -> blank icons.
 CONFIG_LV_USE_FONT_COMPRESSED=y
+# On-panel FPS/CPU overlay while chasing the render bottleneck (btop felt
+# slow); drop once perf is sorted — it costs a little per redraw.
+CONFIG_LV_USE_PERF_MONITOR=y

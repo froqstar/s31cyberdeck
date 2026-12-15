@@ -308,7 +308,7 @@ void kbd_start(void)
         ESP_LOGE(TAG, "UART %d init failed (RX GPIO %d)", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
     } else {
         ESP_LOGI(TAG, "keyboard UART %d @115200, RX GPIO %d", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
-        xTaskCreate(kbd_task, "kbd", 4096, NULL, 4, NULL);
+        xTaskCreate(kbd_task, "kbd", 8192, NULL, 4, NULL);
     }
 #endif
 #endif

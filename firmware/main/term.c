@@ -57,6 +57,7 @@ struct term_s {
     bool cursor_visible;
     int utf8_need;    /* continuation bytes still pending (UTF-8 decode state) */
     uint32_t utf8_cp; /* codepoint accumulated so far */
+    int dirty_y0, dirty_y1; /* rows touched by the current feed batch (-1 = none) */
     /* VT parser state — persists across term_feed calls (SSH chunks may split a sequence) */
     int p_st;         /* ST_GROUND / ST_ESC / ST_CSI / ST_OSC */
     int p_params[16]; /* CSI parameters */
@@ -113,6 +114,17 @@ static cell_t cell_blank(term_t *t)
     return (cell_t){.ch = ' ', .fg = t->fg_def, .bg = t->bg_def, .attr = 0};
 }
 
+/* Mark grid rows [y0..y1] dirty; term_feed invalidates only that band, so a
+ * one-line echo redraws one row instead of the whole widget. */
+static void mark_dirty(term_t *t, int y0, int y1)
+{
+    if (y0 < 0) y0 = 0;
+    if (y1 > t->rows - 1) y1 = t->rows - 1;
+    if (y0 > y1) return;
+    if (t->dirty_y0 < 0 || y0 < t->dirty_y0) t->dirty_y0 = y0;
+    if (y1 > t->dirty_y1) t->dirty_y1 = y1;
+}
+
 /* ---------- scrollback ring ---------- */
 
 /* Push live main-screen line `row` into the ring (oldest kept, newest at end). */
@@ -154,6 +166,7 @@ static void clear_screen(term_t *t)
     t->top = 0;
     t->bottom = t->rows - 1;
     t->sb_off = 0;
+    mark_dirty(t, 0, t->rows - 1);
 }
 
 static void scroll_up(term_t *t, int top, int bottom, int n)
@@ -165,6 +178,7 @@ static void scroll_up(term_t *t, int top, int bottom, int n)
     if (n > bottom - top + 1) {
         n = bottom - top + 1;
     }
+    mark_dirty(t, top, bottom);
     /* Full-screen scroll on the main screen: the lines leaving the top become
      * scrollback. Region scrolls (top>0 or partial) do not. */
     if (top == 0 && bottom == t->rows - 1 && !t->alt && t->sb) {
@@ -198,6 +212,7 @@ static void scroll_down(term_t *t, int top, int bottom, int n)
     if (n > bottom - top + 1) {
         n = bottom - top + 1;
     }
+    mark_dirty(t, top, bottom);
     for (int y = bottom; y - n >= top; y--) {
         memmove(&s[(y + n) * t->cols], &s[y * t->cols], t->cols * sizeof(cell_t));
     }
@@ -220,6 +235,7 @@ static void put_char(term_t *t, uint16_t ch)
             t->cy = t->bottom;
         }
     }
+    mark_dirty(t, t->cy, t->cy);
     s[t->cy * t->cols + t->cx] =
         (cell_t){.ch = ch, .fg = t->pen_fg, .bg = t->pen_bg, .attr = t->pen_attr};
     t->cx++;
@@ -292,6 +308,7 @@ static void apply_sgr(term_t *t, const int *p, int n)
 static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
 {
     int a0 = pn > 0 ? p[0] : 0;
+    int oldy = t->cy; /* cursor may move: redraw old + new row */
     switch (final) {
     case 'A': {
         t->cy -= (a0 ? a0 : 1);
@@ -351,16 +368,19 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
         cell_t b = cell_blank(t);
         int mode = pn > 0 ? p[0] : 0;
         if (mode == 0) { /* cursor → end */
+            mark_dirty(t, t->cy, t->rows - 1);
             for (int y = t->cy; y < t->rows; y++) {
                 int from = (y == t->cy) ? t->cx : 0;
                 for (int x = from; x < t->cols; x++) s[y * t->cols + x] = b;
             }
         } else if (mode == 1) { /* start → cursor */
+            mark_dirty(t, 0, t->cy);
             for (int y = 0; y <= t->cy; y++) {
                 int to = (y == t->cy) ? t->cx : t->cols - 1;
                 for (int x = 0; x <= to; x++) s[y * t->cols + x] = b;
             }
         } else { /* all */
+            mark_dirty(t, 0, t->rows - 1);
             for (int i = 0; i < t->cols * t->rows; i++) s[i] = b;
         }
         break;
@@ -450,10 +470,12 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
     default:
         break;
     }
+    mark_dirty(t, oldy, t->cy); /* cursor moved or visibility changed */
 }
 
 static void esc_dispatch(term_t *t, char c)
 {
+    int oldy = t->cy;
     switch (c) {
     case '7': t->saved_cx = t->cx; t->saved_cy = t->cy; break;
     case '8': t->cx = t->saved_cx; t->cy = t->saved_cy; break;
@@ -465,6 +487,7 @@ static void esc_dispatch(term_t *t, char c)
     default:
         break;
     }
+    mark_dirty(t, oldy, t->cy);
 }
 
 void term_feed(term_t *t, const uint8_t *data, int len)
@@ -472,6 +495,8 @@ void term_feed(term_t *t, const uint8_t *data, int len)
     /* Parser state persists across calls: SSH delivers data in chunks, so an
      * escape sequence can be split mid-way. Load persisted state, parse, save
      * it back. params[] is written through the pointer into the struct. */
+    t->dirty_y0 = -1;
+    t->dirty_y1 = -1;
     int st = t->p_st;
     int *params = t->p_params;
     int pn = t->p_pn;
@@ -571,7 +596,21 @@ void term_feed(term_t *t, const uint8_t *data, int len)
     t->p_st = st;
     t->p_pn = pn;
     t->p_priv = priv;
-    lv_obj_invalidate(t->obj);
+    /* Invalidate only the touched row band; a scrolled view shows ring lines
+     * that dirty tracking doesn't cover, so fall back to the whole widget. */
+    if (t->sb_off > 0) {
+        lv_obj_invalidate(t->obj);
+    } else if (t->dirty_y0 >= 0) {
+        lv_area_t full;
+        lv_obj_get_content_coords(t->obj, &full);
+        lv_area_t a = {
+            .x1 = full.x1,
+            .x2 = full.x2,
+            .y1 = full.y1 + t->dirty_y0 * t->line_h,
+            .y2 = full.y1 + (t->dirty_y1 + 1) * t->line_h,
+        };
+        lv_obj_invalidate_area(t->obj, &a);
+    }
 }
 
 static long g_term_draws = 0;
@@ -609,7 +648,7 @@ static inline bool color_eq(lv_color_t a, lv_color_t b)
 }
 
 static void draw_cell_bg(lv_layer_t *layer, int ox, int oy, term_t *t, int x, int y,
-                         lv_color_t bg)
+                         int w, lv_color_t bg)
 {
     lv_draw_rect_dsc_t rd;
     lv_draw_rect_dsc_init(&rd);
@@ -619,7 +658,7 @@ static void draw_cell_bg(lv_layer_t *layer, int ox, int oy, term_t *t, int x, in
     lv_area_t a = {
         .x1 = ox + x * t->char_w,
         .y1 = oy + y * t->line_h,
-        .x2 = ox + (x + 1) * t->char_w,
+        .x2 = ox + (x + w) * t->char_w,
         .y2 = oy + (y + 1) * t->line_h,
     };
     lv_draw_rect(layer, &rd, &a);
@@ -942,7 +981,7 @@ static void term_draw_cb(lv_event_t *e)
             }
             if (is_procedural_glyph(c->ch)) {
                 if (!color_eq(bg, t->bg_def)) {
-                    draw_cell_bg(layer, ox, oy, t, x, y, bg);
+                    draw_cell_bg(layer, ox, oy, t, x, y, 1, bg);
                 }
                 draw_procedural_glyph(layer, ox, oy, t, x, y, c->ch, fg);
                 x++;
@@ -972,9 +1011,7 @@ static void term_draw_cb(lv_event_t *e)
             }
             textbuf[tn] = '\0';
             if (!color_eq(bg, t->bg_def)) {
-                for (int i = x0; i < x0 + tn; i++) {
-                    draw_cell_bg(layer, ox, oy, t, i, y, bg);
-                }
+                draw_cell_bg(layer, ox, oy, t, x0, y, tn, bg); /* one rect per run */
             }
             draw_text_run(layer, ox, oy, t, x0, y, textbuf, tn, fg, attr);
         }
@@ -983,7 +1020,7 @@ static void term_draw_cb(lv_event_t *e)
     /* cursor only on the live (unscrolled) view */
     if (!scrolled && t->cursor_visible && t->cx < t->cols && t->cy < t->rows) {
         int x = t->cx, y = t->cy;
-        draw_cell_bg(layer, ox, oy, t, x, y, t->pen_fg);
+        draw_cell_bg(layer, ox, oy, t, x, y, 1, t->pen_fg);
         const cell_t *c = &s[y * t->cols + x];
         if (c->ch >= 0x20 && c->ch <= 0x7e) {
             char ch = (char)c->ch;
@@ -1087,6 +1124,8 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
     alloc_cells(t);
     alloc_sb(t);
     clear_screen(t);
+    t->dirty_y0 = -1;
+    t->dirty_y1 = -1;
     t->pen_fg = t->fg_def;
     t->pen_bg = t->bg_def;
     t->pen_attr = 0;

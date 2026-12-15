@@ -19,7 +19,7 @@ typedef enum {
 
 #define SSHM_SESS_MAX 8
 #define SSHM_SESS_LEN 24
-#define SSHM_DATA_MAX 512
+#define SSHM_DATA_MAX 4096
 
 typedef struct {
     sshm_ev_type_t type;

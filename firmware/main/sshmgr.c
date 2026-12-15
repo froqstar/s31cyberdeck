@@ -25,11 +25,13 @@ static const char *TAG = "sshmgr";
 #define MAX_HOSTS SSHM_MAX_HOSTS
 #define MAX_CHANS 12
 #define CMD_QUEUE_LEN 8
-#define EV_QUEUE_LEN 16
+#define EV_QUEUE_LEN 32
 /* libssh known_hosts lookup stacks two 8 KB line buffers (lookup entry_buf +
  * read_entries line, MAX_LINE_SIZE) plus 1 KB err msgs on top of the
  * connect/kex frames — 12 KB overflowed (stack protection fault / TLSF
- * corruption). 32 KB covers the worst path with headroom. */
+ * corruption). The task's own 4 KB cmd/buf/ev structs are heap-allocated, so
+ * 32 KB covers the libssh worst path with headroom — and xTaskCreate(40 KB)
+ * failed outright on the tight internal heap ("task create failed"). */
 #define TASK_STACK 32768
 #define KEEPALIVE_US (30 * 1000000LL)
 #define RECONNECT_MIN_MS 1000
@@ -524,23 +526,41 @@ static void handle_cmd(host_t *h, cmd_t *cmd)
 static void host_task(void *arg)
 {
     host_t *h = arg;
-    cmd_t cmd;
-    char buf[SSHM_DATA_MAX];
-
-    if (host_connect(h) != 0) {
-        sshm_ev_t ev = {.type = SSHM_FAILED, .host = h->host, .tab = -1};
-        post_ev(&ev);
+    /* cmd (4 KB) + read buf (4 KB) + ev (4 KB) on the heap: as task-stack
+     * locals they forced a 40 KB task stack, which xTaskCreate couldn't
+     * allocate on the internal heap. One ev is reused — post_ev copies it
+     * into the queue before returning. */
+    cmd_t *cmd = calloc(1, sizeof(cmd_t));
+    char *buf = calloc(1, SSHM_DATA_MAX);
+    sshm_ev_t *ev = calloc(1, sizeof(sshm_ev_t));
+    if (cmd == NULL || buf == NULL || ev == NULL) {
+        ESP_LOGE(TAG, "h%d task struct alloc failed", h->host);
+        free(cmd);
+        free(buf);
+        free(ev);
         h->task = NULL;
         vTaskDelete(NULL);
         return;
     }
-    sshm_ev_t ev = {.type = SSHM_CONNECTED, .host = h->host, .tab = -1};
-    post_ev(&ev);
+
+    if (host_connect(h) != 0) {
+        ev->type = SSHM_FAILED;
+        ev->host = h->host;
+        ev->tab = -1;
+        post_ev(ev);
+        h->task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+    ev->type = SSHM_CONNECTED;
+    ev->host = h->host;
+    ev->tab = -1;
+    post_ev(ev);
 
     int64_t last_ka = esp_timer_get_time();
     for (;;) {
-        while (xQueueReceive(h->cmdq, &cmd, 0) == pdTRUE) {
-            handle_cmd(h, &cmd);
+        while (xQueueReceive(h->cmdq, cmd, 0) == pdTRUE) {
+            handle_cmd(h, cmd);
         }
         service_listing(h);
 
@@ -549,37 +569,50 @@ static void host_task(void *arg)
             if (!c->alive) {
                 continue;
             }
-            int n = ssh_channel_read_timeout(c->ch, buf, sizeof(buf), 0, 10);
-            if (n > 0) {
-                sshm_ev_t dev = {0};
-                dev.type = SSHM_DATA;
-                dev.host = h->host;
-                dev.tab = c->tab;
-                dev.data_len = n;
-                memcpy(dev.data, buf, n);
-                post_ev(&dev);
-                h->last_activity = esp_timer_get_time();
-            } else if (n == SSH_ERROR) {
-                ESP_LOGW(TAG, "h%d chan %d read error: %s", h->host, c->tab,
-                         ssh_get_error(h->ses));
-                chan_release(h, c);
-                c->wanted = false;
-                recount_refcount(h);
-                sshm_ev_t dev = {.type = SSHM_EOF, .host = h->host, .tab = c->tab};
-                post_ev(&dev);
-            } else {
-                /* n == 0 (timeout) or SSH_AGAIN (no data yet, retry): the channel
-                 * is fine — only tear it down if it is actually EOF/closed.
-                 * Drain stderr first: unread stderr keeps is_eof() false. */
-                drain_stderr(c->ch);
-                if (ssh_channel_is_eof(c->ch) || ssh_channel_is_closed(c->ch)) {
+            /* Drain in bursts: a btop frame is dozens of chunks; one read per
+             * loop would lag the burst behind the 5 ms tick. */
+            bool dead = false;
+            for (int r = 0; r < 8; r++) {
+                int n = ssh_channel_read_timeout(c->ch, buf, SSHM_DATA_MAX, 0, 10);
+                if (n > 0) {
+                    ev->type = SSHM_DATA;
+                    ev->host = h->host;
+                    ev->tab = c->tab;
+                    ev->data_len = n;
+                    memcpy(ev->data, buf, n);
+                    post_ev(ev);
+                    h->last_activity = esp_timer_get_time();
+                    continue;
+                } else if (n == SSH_ERROR) {
+                    ESP_LOGW(TAG, "h%d chan %d read error: %s", h->host, c->tab,
+                             ssh_get_error(h->ses));
                     chan_release(h, c);
                     c->wanted = false;
                     recount_refcount(h);
-                    sshm_ev_t dev = {.type = SSHM_EOF, .host = h->host, .tab = c->tab};
-                    post_ev(&dev);
-                    h->last_activity = esp_timer_get_time();
+                    ev->type = SSHM_EOF;
+                    ev->host = h->host;
+                    ev->tab = c->tab;
+                    post_ev(ev);
+                    dead = true;
+                    break;
+                } else {
+                    break; /* n == 0 (timeout) or SSH_AGAIN: quiet for now */
                 }
+            }
+            if (dead) {
+                continue;
+            }
+            /* Drain stderr first: unread stderr keeps is_eof() false. */
+            drain_stderr(c->ch);
+            if (ssh_channel_is_eof(c->ch) || ssh_channel_is_closed(c->ch)) {
+                chan_release(h, c);
+                c->wanted = false;
+                recount_refcount(h);
+                ev->type = SSHM_EOF;
+                ev->host = h->host;
+                ev->tab = c->tab;
+                post_ev(ev);
+                h->last_activity = esp_timer_get_time();
             }
         }
 
@@ -598,8 +631,10 @@ static void host_task(void *arg)
                 h->list_ch = NULL;
                 h->listing = false;
             }
-            sshm_ev_t lost = {.type = SSHM_LOST, .host = h->host, .tab = -1};
-            post_ev(&lost);
+            ev->type = SSHM_LOST;
+            ev->host = h->host;
+            ev->tab = -1;
+            post_ev(ev);
             host_free_session(h);
 
             int backoff_ms = RECONNECT_MIN_MS;
@@ -610,8 +645,10 @@ static void host_task(void *arg)
                 }
                 host_connect(h); /* sets connected on success */
             }
-            sshm_ev_t conn = {.type = SSHM_CONNECTED, .host = h->host, .tab = -1};
-            post_ev(&conn);
+            ev->type = SSHM_CONNECTED;
+            ev->host = h->host;
+            ev->tab = -1;
+            post_ev(ev);
 
             for (int i = 0; i < MAX_CHANS; i++) {
                 chan_t *c = &h->chans[i];
@@ -622,9 +659,11 @@ static void host_task(void *arg)
                 if (chan_open_tmux(h, c->tab, c->sess, c->cols, c->rows, &ch) != 0) {
                     c->wanted = false;
                     recount_refcount(h);
-                    sshm_ev_t fe = {.type = SSHM_FAILED, .host = h->host,
-                                    .tab = c->tab, .err = -8};
-                    post_ev(&fe);
+                    ev->type = SSHM_FAILED;
+                    ev->host = h->host;
+                    ev->tab = c->tab;
+                    ev->err = -8;
+                    post_ev(ev);
                 } else {
                     c->ch = ch;
                     c->alive = true;
@@ -658,8 +697,17 @@ static void ensure_task(host_t *h)
     if (xTaskCreate(host_task, "ssh", TASK_STACK, h, 5, &h->task) != pdPASS) {
         h->task = NULL;
         ESP_LOGE(TAG, "h%d task create failed", h->host);
-        sshm_ev_t ev = {.type = SSHM_FAILED, .host = h->host, .tab = -1, .err = -9};
-        post_ev(&ev);
+        /* sshm_ev_t is ~4 KB — heap so small caller tasks (kbd/usb 8 KB)
+         * can't overflow building it. */
+        sshm_ev_t *ev = calloc(1, sizeof(sshm_ev_t));
+        if (ev) {
+            ev->type = SSHM_FAILED;
+            ev->host = h->host;
+            ev->tab = -1;
+            ev->err = -9;
+            post_ev(ev);
+            free(ev);
+        }
     }
 }
 
@@ -752,8 +800,17 @@ void sshm_list_sessions(int host)
     if (!h) {
         return;
     }
-    cmd_t cmd = {.op = CMD_LIST, .tab = -1};
-    queue_cmd(h, &cmd);
+    /* cmd_t is ~4 KB — callers run on small task stacks (kbd 4 KB, ui 8 KB),
+     * so build it on the heap; the queue copies it out. */
+    cmd_t *cmd = calloc(1, sizeof(cmd_t));
+    if (cmd == NULL) {
+        ESP_LOGE(TAG, "h%d cmd alloc failed", host);
+        return;
+    }
+    cmd->op = CMD_LIST;
+    cmd->tab = -1;
+    queue_cmd(h, cmd);
+    free(cmd);
 }
 
 bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows)
@@ -762,20 +819,25 @@ bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows)
     if (!h) {
         return false;
     }
-    cmd_t cmd = {0};
-    cmd.op = CMD_OPEN;
-    cmd.tab = tab;
-    cmd.cols = cols;
-    cmd.rows = rows;
+    cmd_t *cmd = calloc(1, sizeof(cmd_t));
+    if (cmd == NULL) {
+        ESP_LOGE(TAG, "h%d cmd alloc failed", host);
+        return false;
+    }
+    cmd->op = CMD_OPEN;
+    cmd->tab = tab;
+    cmd->cols = cols;
+    cmd->rows = rows;
     size_t sl = session ? strlen(session) : 0;
     if (sl >= SSHM_SESS_LEN) {
         sl = SSHM_SESS_LEN - 1;
     }
     if (sl > 0) {
-        memcpy(cmd.session, session, sl);
+        memcpy(cmd->session, session, sl);
     }
-    cmd.session[sl] = '\0';
-    queue_cmd(h, &cmd);
+    cmd->session[sl] = '\0';
+    queue_cmd(h, cmd);
+    free(cmd);
     return true;
 }
 
@@ -785,8 +847,15 @@ void sshm_close_tab(int host, int tab)
     if (!h) {
         return;
     }
-    cmd_t cmd = {.op = CMD_CLOSE, .tab = tab};
-    queue_cmd(h, &cmd);
+    cmd_t *cmd = calloc(1, sizeof(cmd_t));
+    if (cmd == NULL) {
+        ESP_LOGE(TAG, "h%d cmd alloc failed", host);
+        return;
+    }
+    cmd->op = CMD_CLOSE;
+    cmd->tab = tab;
+    queue_cmd(h, cmd);
+    free(cmd);
 }
 
 void sshm_send_input(int host, int tab, const uint8_t *data, int len)
@@ -795,12 +864,17 @@ void sshm_send_input(int host, int tab, const uint8_t *data, int len)
     if (!h || len <= 0 || len > SSHM_DATA_MAX) {
         return;
     }
-    cmd_t cmd = {0};
-    cmd.op = CMD_INPUT;
-    cmd.tab = tab;
-    cmd.data_len = len;
-    memcpy(cmd.data, data, len);
-    queue_cmd(h, &cmd);
+    cmd_t *cmd = calloc(1, sizeof(cmd_t));
+    if (cmd == NULL) {
+        ESP_LOGE(TAG, "h%d cmd alloc failed", host);
+        return;
+    }
+    cmd->op = CMD_INPUT;
+    cmd->tab = tab;
+    cmd->data_len = len;
+    memcpy(cmd->data, data, len);
+    queue_cmd(h, cmd);
+    free(cmd);
 }
 
 void sshm_resize_tab(int host, int tab, int cols, int rows)
@@ -809,6 +883,15 @@ void sshm_resize_tab(int host, int tab, int cols, int rows)
     if (!h) {
         return;
     }
-    cmd_t cmd = {.op = CMD_RESIZE, .tab = tab, .cols = cols, .rows = rows};
-    queue_cmd(h, &cmd);
+    cmd_t *cmd = calloc(1, sizeof(cmd_t));
+    if (cmd == NULL) {
+        ESP_LOGE(TAG, "h%d cmd alloc failed", host);
+        return;
+    }
+    cmd->op = CMD_RESIZE;
+    cmd->tab = tab;
+    cmd->cols = cols;
+    cmd->rows = rows;
+    queue_cmd(h, cmd);
+    free(cmd);
 }

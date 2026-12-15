@@ -1904,7 +1904,8 @@ static void handle_event(const sshm_ev_t *ev)
 
 static void ui_task(void *arg)
 {
-    sshm_ev_t ev;
+    /* sshm_ev_t is ~4 KB: keep it off the 8 KB task stack (single consumer). */
+    static sshm_ev_t ev;
     int64_t last_topbar = 0;
     int64_t last_wifi = 0;
     int64_t last_prov = 0;
