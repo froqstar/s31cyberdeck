@@ -7,6 +7,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -526,20 +527,29 @@ static void handle_cmd(host_t *h, cmd_t *cmd)
 static void host_task(void *arg)
 {
     host_t *h = arg;
-    /* cmd (4 KB) + read buf (4 KB) + ev (4 KB) on the heap: as task-stack
-     * locals they forced a 40 KB task stack, which xTaskCreate couldn't
-     * allocate on the internal heap. One ev is reused — post_ev copies it
-     * into the queue before returning. */
-    cmd_t *cmd = calloc(1, sizeof(cmd_t));
-    char *buf = calloc(1, SSHM_DATA_MAX);
-    sshm_ev_t *ev = calloc(1, sizeof(sshm_ev_t));
+    /* cmd (4 KB) + read buf (4 KB) + ev (4 KB): PSRAM-preferred so the ssh
+     * task costs ~nothing on the internal heap; one ev is reused — post_ev
+     * copies it into the queue before returning. */
+    cmd_t *cmd = heap_caps_malloc_prefer(sizeof(cmd_t), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+    char *buf = heap_caps_malloc_prefer(SSHM_DATA_MAX, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+    sshm_ev_t *ev = heap_caps_malloc_prefer(sizeof(sshm_ev_t), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+    if (cmd) {
+        memset(cmd, 0, sizeof(*cmd));
+    }
+    if (buf) {
+        memset(buf, 0, SSHM_DATA_MAX);
+    }
+    if (ev) {
+        memset(ev, 0, sizeof(*ev));
+    }
     if (cmd == NULL || buf == NULL || ev == NULL) {
         ESP_LOGE(TAG, "h%d task struct alloc failed", h->host);
         free(cmd);
         free(buf);
         free(ev);
+        TaskHandle_t self = h->task;
         h->task = NULL;
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(self);
         return;
     }
 
@@ -548,8 +558,9 @@ static void host_task(void *arg)
         ev->host = h->host;
         ev->tab = -1;
         post_ev(ev);
+        TaskHandle_t self = h->task;
         h->task = NULL;
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(self); /* PSRAM stack: must delete via caps */
         return;
     }
     ev->type = SSHM_CONNECTED;
@@ -694,9 +705,19 @@ static void ensure_task(host_t *h)
     if (h->task != NULL) {
         return;
     }
-    if (xTaskCreate(host_task, "ssh", TASK_STACK, h, 5, &h->task) != pdPASS) {
+    /* Stack from PSRAM: the internal heap is too fragmented for a 32 KB task
+     * once WiFi + tailnet are up ("task create failed" on connect). TCB stays
+     * internal (xTaskCreateWithCaps requirement); internal fallback covers
+     * boards without PSRAM. */
+    BaseType_t rc =
+        xTaskCreateWithCaps(host_task, "ssh", TASK_STACK, h, 5, &h->task, MALLOC_CAP_SPIRAM);
+    if (rc != pdPASS) {
+        rc = xTaskCreate(host_task, "ssh", TASK_STACK, h, 5, &h->task);
+    }
+    if (rc != pdPASS) {
         h->task = NULL;
-        ESP_LOGE(TAG, "h%d task create failed", h->host);
+        ESP_LOGE(TAG, "h%d task create failed (int free %u B)", h->host,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         /* sshm_ev_t is ~4 KB — heap so small caller tasks (kbd/usb 8 KB)
          * can't overflow building it. */
         sshm_ev_t *ev = calloc(1, sizeof(sshm_ev_t));
