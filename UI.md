@@ -56,6 +56,7 @@ Single view (1024×600)              Split view (2× 512×600)
 ### 3.3 Tab behaviour
 - Click **inactive tab** → it becomes the pane's active view.
 - Click **active tab** → **closes the tab** = detach/close that tmux channel (terminal gone).
+- In split mode only **one tab at a time** is active (green) across both panes: clicking a tab in the other pane deactivates the previously active one, so clicking it again **re-selects** it instead of closing it. Each pane keeps showing its own tab until another tab is picked in that pane.
 - When the **last tab of a host** closes (across all panes) → the SSH connection to that host is dropped. While ≥1 tab remains, the connection stays.
 
 ### 3.4 Split toggle

@@ -72,7 +72,9 @@ typedef struct {
 
 static tab_t tabs[MAX_TABS];
 static int n_tabs = 0;
-static int active_tab[2] = {-1, -1}; /* tab index per pane, -1 = none */
+static int active_tab[2] = {-1, -1}; /* shown tab per pane, -1 = none */
+static int sel_tab = -1;             /* single selected (green) tab across both
+                                      * panes; click again = close. -1 = none */
 static bool split_mode = false;
 static int cur_pane = 0;
 static int next_tid = 1;
@@ -279,6 +281,7 @@ static void rebuild_wifi_list(void);
 static void open_wifi_pwd(int i, const char *ssid);
 static void show_error(const char *msg);
 static void add_tab(int hi, const char *session, int p);
+static void activate_tab(int idx);
 static void close_tab(int idx);
 static int find_tab_by_tid(int host, int tid);
 static void set_overlay(bool on);
@@ -299,16 +302,11 @@ static void tab_click_cb(lv_event_t *e)
     if (idx < 0 || idx >= n_tabs) {
         return;
     }
-    int p = tabs[idx].pane;
-    if (active_tab[p] == idx) {
+    if (sel_tab == idx) {
         /* close tab: drop it (last tab of a host would drop the SSH conn) */
         close_tab(idx);
     } else {
-        cur_pane = p;
-        active_tab[p] = idx;
-        rebuild_bar(p);
-        show_term(p);
-        update_active_pane();
+        activate_tab(idx);
     }
 }
 
@@ -323,7 +321,7 @@ static void rebuild_bar(int p)
         const ssh_host_t *hc = sshm_host_get(tabs[i].host);
         char t[96]; /* name(63) + ':' + sess(23) + NUL = 88 max */
         snprintf(t, sizeof(t), "%s:%s", hc ? hc->name : "?", tabs[i].sess);
-        bool act = (active_tab[p] == i);
+        bool act = (sel_tab == i);
         mk_btn(bar[p], t, act ? C_ACCENT : C_BTN, act ? C_ON_ACC : C_FG,
                tab_click_cb, (void *)(intptr_t)i);
         count++;
@@ -350,6 +348,21 @@ static void show_term(int p)
     }
 }
 
+/* Select a tab: show it in its pane and make it the single green (selected)
+ * tab across both panes — only one tab is selected at a time, so clicking a
+ * tab in the other pane re-selects it instead of closing it. */
+static void activate_tab(int idx)
+{
+    int p = tabs[idx].pane;
+    cur_pane = p;
+    active_tab[p] = idx;
+    sel_tab = idx;
+    rebuild_bar(0);
+    rebuild_bar(1);
+    show_term(p);
+    update_active_pane();
+}
+
 static void close_tab(int idx)
 {
     if (idx < 0 || idx >= n_tabs) {
@@ -368,6 +381,11 @@ static void close_tab(int idx)
         } else if (active_tab[q] > idx) {
             active_tab[q]--;
         }
+    }
+    if (sel_tab == idx) {
+        sel_tab = -1;
+    } else if (sel_tab > idx) {
+        sel_tab--;
     }
     rebuild_bar(0);
     rebuild_bar(1);
@@ -393,11 +411,7 @@ static void add_tab(int hi, const char *session, int p)
         const ssh_host_t *hc = sshm_host_get(hi);
         if (tabs[i].pane == p && tabs[i].host == hi && hc &&
             strcmp(tabs[i].sess, session) == 0) {
-            cur_pane = p;
-            active_tab[p] = i;
-            rebuild_bar(p);
-            show_term(p);
-            update_active_pane();
+            activate_tab(i);
             return;
         }
     }
@@ -412,12 +426,8 @@ static void add_tab(int hi, const char *session, int p)
     int cols, rows;
     term_grid(p, &cols, &rows);
     tabs[n_tabs].term = term_create(termbox[p], cols, rows, term_font(p));
-    cur_pane = p;
-    active_tab[p] = n_tabs;
     n_tabs++;
-    rebuild_bar(p);
-    show_term(p);
-    update_active_pane();
+    activate_tab(n_tabs - 1);
     sshm_open_tab(hi, tabs[n_tabs - 1].tid, session, cols, rows);
 }
 
@@ -440,6 +450,7 @@ static void split_toggle_cb(lv_event_t *e)
         }
     }
     active_tab[1] = -1;
+    sel_tab = active_tab[0];
     if (split_mode) {
         lv_obj_clear_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -491,6 +502,7 @@ int ui_sim_split_demo(const char *s0, const char *s1)
     }
     active_tab[0] = 0;
     active_tab[1] = (n_tabs > 1) ? 1 : -1;
+    sel_tab = (n_tabs > 0) ? 0 : -1;
     cur_pane = 0;
     rebuild_bar(0);
     rebuild_bar(1);
@@ -530,8 +542,7 @@ static void move_tab(int dir)
         tab_t tmp = tabs[act + dir];
         tabs[act + dir] = tabs[act];
         tabs[act] = tmp;
-        active_tab[p] = act + dir;
-        rebuild_bar(p);
+        activate_tab(act + dir);
         return;
     }
     if (!split_mode) {
@@ -549,6 +560,7 @@ static void move_tab(int dir)
     sshm_resize_tab(t.host, t.tid, cols, rows);
     active_tab[p] = -1;
     active_tab[1 - p] = n_tabs - 1;
+    sel_tab = n_tabs - 1;
     cur_pane = 1 - p;
     rebuild_bar(0);
     rebuild_bar(1);
