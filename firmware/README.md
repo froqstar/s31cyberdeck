@@ -84,7 +84,20 @@ IDF 6.1 `netif_callback_fn` reads `netif->state` as `esp_netif_t`
 flips `LWIP_ESP_NETIF_DATA=1` → callback skips the WG netif. Verified:
 deck joined tailnet (100.105.115.66, 11 peers, WG handshakes direct+DERP),
 wizard completed, ed25519 identity generated. Drop the workaround when
-microlink ships a fix.
+microlink ships a fix. 2026-12-15 (SSH first-connect): four gates between
+tap and session, each with its own failure — (1) libssh parses
+`~/.ssh/config` via `$HOME`/getpwuid, neither exists on bare-metal newlib →
+"Failed to process system configuration files": `sshm_init` sets `HOME=/`
+and sessions pass `SSH_OPTIONS_PROCESS_CONFIG=false`; (2) `ssh_options_apply`
+expands sshdir the same way → same fix; (3) libssh's `port/idf_compat.h`
+aliases `NI_NUMERICHOST` to lwIP's `AI_NUMERICHOST` (0x04) but espressif's
+sock_utils `getnameinfo()` only accepts the POSIX 0x1 → `EAI_BADFLAGS` →
+"getnameinfo failed: Success" before any TCP: patch the alias to 0x1
+(`tools/patch_managed_components.sh` re-applies it after a component
+refetch — managed_components is gitignored); (4) first tap then panicked:
+the ssh task's 12 KB stack overflowed in libssh's known_hosts read (two
+8 KB `MAX_LINE_SIZE` buffers stacked) → TLSF assert / stack protection
+fault → `TASK_STACK` 32 KB.
 
 ## Configuration
 

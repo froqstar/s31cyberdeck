@@ -26,7 +26,11 @@ static const char *TAG = "sshmgr";
 #define MAX_CHANS 12
 #define CMD_QUEUE_LEN 8
 #define EV_QUEUE_LEN 16
-#define TASK_STACK 12288
+/* libssh known_hosts lookup stacks two 8 KB line buffers (lookup entry_buf +
+ * read_entries line, MAX_LINE_SIZE) plus 1 KB err msgs on top of the
+ * connect/kex frames — 12 KB overflowed (stack protection fault / TLSF
+ * corruption). 32 KB covers the worst path with headroom. */
+#define TASK_STACK 32768
 #define KEEPALIVE_US (30 * 1000000LL)
 #define RECONNECT_MIN_MS 1000
 #define RECONNECT_MAX_MS 30000
@@ -131,6 +135,10 @@ static int host_connect(host_t *h)
     int strict = 0;
     int timeout = 10;
     int on = 1;
+    /* Config-file processing OFF: libssh expands ~/.ssh/config via $HOME/
+     * getpwuid — neither exists on bare-metal newlib, so ssh_connect() aborts
+     * with "Failed to process system configuration files" before any TCP. */
+    bool no_config = false;
 
     /* A cold tailnet peer can race the on-demand WireGuard handshake, so the
      * first TCP connect may fail while the tunnel is still coming up: wait
@@ -147,6 +155,7 @@ static int host_connect(host_t *h)
         ssh_options_set(h->ses, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
         ssh_options_set(h->ses, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
         ssh_options_set(h->ses, SSH_OPTIONS_PUBKEY_AUTH, &on);
+        ssh_options_set(h->ses, SSH_OPTIONS_PROCESS_CONFIG, &no_config);
 
         int rc = ssh_connect(h->ses);
         if (rc == SSH_OK) {
@@ -665,6 +674,14 @@ const ssh_host_t *sshm_host_get(int idx)
 
 void sshm_init(void)
 {
+    /* libssh expands ~ paths via $HOME (getpwuid/passwd don't exist on
+     * bare-metal newlib) — without it ssh_connect()/ssh_options_apply()
+     * abort ("Failed to process system configuration files" / "Couldn't
+     * apply options"). Point HOME at "/": sshdir/known_hosts/config expand
+     * to paths that don't exist, and libssh skips missing files (nothing
+     * writes to them: host-key checks are off). */
+    setenv("HOME", "/", 1);
+
     /* libssh needs explicit init on this port: the component build disables
      * the auto-init constructor (port/config.h), so nothing else initializes
      * it. Refcounted/idempotent — sshkey_load() may call it too. */
