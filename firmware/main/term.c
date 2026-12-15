@@ -1043,6 +1043,10 @@ term_t *term_create(lv_obj_t *parent, int cols, int rows, const lv_font_t *font)
 
     t->obj = lv_obj_create(parent);
     lv_obj_set_size(t->obj, LV_PCT(100), LV_PCT(100));
+    /* The theme's card style gives plain objects pad 20; the terminal draws
+     * from its content coords, so any padding shifts the grid: gap on the
+     * left, cut on the right, short at the bottom. */
+    lv_obj_set_style_pad_all(t->obj, 0, 0);
     lv_obj_set_style_bg_color(t->obj, t->bg_def, 0);
     lv_obj_set_style_bg_opa(t->obj, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(t->obj, 0, 0);

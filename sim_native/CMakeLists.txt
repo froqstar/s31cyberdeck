@@ -36,9 +36,10 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(LV_BUILD_CONF_PATH ${SIM_DIR}/lv_conf.h CACHE STRING "" FORCE)
 add_subdirectory(${LVGL_DIR} ${CMAKE_CURRENT_BINARY_DIR}/lvgl)
 
-# ---------- SDL2 ----------
+# ---------- SDL2 (only the interactive cyberdeck_sim needs it; the headless
+# cyberdeck_sim_ui renders to PPM without it) ----------
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL2 REQUIRED sdl2)
+pkg_check_modules(SDL2 sdl2)
 
 # ---------- compile-time host config (localhost) ----------
 # The firmware discovers hosts at runtime from tailnet peers; the sim has no
@@ -53,6 +54,7 @@ configure_file(${SIM_DIR}/sim_config.h.in ${CMAKE_BINARY_DIR}/sim_config.h @ONLY
 
 # Headless SSH-terminal sim: compiles the real sshmgr.c, which now needs the
 # sshkey stub + esp_err.h, so it pulls in the uistub stub layer as well.
+if(SDL2_FOUND)
 add_executable(cyberdeck_sim
     ${MAIN_DIR}/sshmgr.c
     ${MAIN_DIR}/term.c
@@ -86,6 +88,7 @@ target_link_libraries(cyberdeck_sim PRIVATE
     ${SDL2_LIBRARIES}
     crypto ssl z pthread m
 )
+endif()
 
 # ---------- headless UI render harness (real ui.c, stubbed peripherals) ----------
 add_executable(cyberdeck_sim_ui
