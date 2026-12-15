@@ -1975,6 +1975,13 @@ static void kbd_scroll_cb(int dir, int page)
 
 void ui_init(void)
 {
+    /* The lvgl worker is already live (display_init started it): build the
+     * whole UI under the display lock, else the worker's lv_timer_handler
+     * renders the half-built tree (style/obj corruption at boot). */
+    if (!lvgl_display_lock(-1)) {
+        ESP_LOGE("ui", "display lock failed at init");
+        return;
+    }
     grp = lv_group_create();
     lv_group_set_default(grp);
 
@@ -2004,6 +2011,7 @@ void ui_init(void)
 
     /* Lock screen: boot check while a device password is stored. */
     ui_lock_show();
+    lvgl_display_unlock();
 
     xTaskCreate(ui_task, "ui", 8192, NULL, 4, NULL);
 }
