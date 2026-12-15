@@ -692,6 +692,9 @@ void sshm_init(void)
 bool sshm_next_event(sshm_ev_t *ev, int timeout_ms)
 {
     if (s_evq == NULL) {
+        /* sshm deferred (first-boot provisioning): yield instead of spinning —
+         * callers poll this in a loop and would starve the idle task (WDT). */
+        vTaskDelay(pdMS_TO_TICKS(timeout_ms));
         return false;
     }
     TickType_t ticks = (timeout_ms < 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);

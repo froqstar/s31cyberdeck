@@ -1,9 +1,13 @@
-/* UART keyboard decoder: HID boot reports → LVGL keys / terminal bytes.
+/* Keyboard decoder: HID boot reports → LVGL keys / terminal bytes.
  *
- * The RP2040 keyboard (../README.md §Keyboard) emits an 8-byte USB HID boot
- * report on every matrix state change over UART (115200 8N1). This task
- * re-frames the byte stream, diffs consecutive reports into press events and
- * decodes them two ways:
+ * Two report sources feed the same decode path (kbd_feed_report):
+ *  - UART task (kbd_task below): the RP2040 keyboard (../README.md §Keyboard)
+ *    emits an 8-byte USB HID boot report on every matrix state change over
+ *    UART (115200 8N1); this task re-frames the byte stream.
+ *  - USB HID keyboard (usbkbd.c): boot-protocol reports from any keyboard on
+ *    the HS OTG Type-C port, via the espressif/usb_host_hid driver.
+ *
+ * Consecutive reports are diffed into press events and decoded two ways:
  *  - overlay mode (a UI dropdown/prompt is open): LVGL key codes for the
  *    keypad indev → lv_group focus nav / textarea input.
  *  - terminal mode: byte streams (printables, \r, \x7f, ESC sequences) fed to
@@ -16,10 +20,12 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lvgl.h"
 
 #include "kbd.h"
+#include "usbkbd.h"
 
 static const char *TAG = "kbd";
 
@@ -75,6 +81,26 @@ static QueueHandle_t s_key_q;
 static kbd_term_cb_t s_term_cb;
 static kbd_scroll_cb_t s_scroll_cb;
 static volatile bool s_overlay = false;
+
+/* Shared decode state: consecutive-report diff (press/release) for every
+ * source. s_dec_mutex serialises the producer contexts (kbd task + USB
+ * HID driver task); with a single source there is no contention. */
+static uint8_t s_prev[8];
+static bool s_have_prev;
+static SemaphoreHandle_t s_dec_mutex;
+
+static void handle_report(const uint8_t r[8], const uint8_t prev[8]);
+
+void kbd_feed_report(const uint8_t r[8])
+{
+    xSemaphoreTake(s_dec_mutex, portMAX_DELAY);
+    if (s_have_prev) {
+        handle_report(r, s_prev);
+    }
+    memcpy(s_prev, r, 8);
+    s_have_prev = true;
+    xSemaphoreGive(s_dec_mutex);
+}
 
 QueueHandle_t kbd_key_queue(void)
 {
@@ -177,8 +203,21 @@ static void handle_report(const uint8_t r[8], const uint8_t prev[8])
     uint8_t mods = r[0];
     for (int i = 2; i < 8; i++) {
         uint8_t u = r[i];
-        if (u == 0 || prev[i] == u) {
-            continue; /* unused or unchanged */
+        if (u == 0) {
+            continue; /* unused slot */
+        }
+        /* Set membership, not slot position: some keyboards reorder the 6KRO
+         * slots between reports (typematic / modifier changes) — a positional
+         * diff would re-emit reordered keys as new presses. */
+        bool held = false;
+        for (int j = 2; j < 8; j++) {
+            if (prev[j] == u) {
+                held = true;
+                break;
+            }
+        }
+        if (held) {
+            continue;
         }
         if (s_overlay) {
             uint32_t code = decode_overlay(u, mods);
@@ -215,8 +254,6 @@ static void kbd_task(void *arg)
 {
     uint8_t stream[256];
     int stream_len = 0;
-    uint8_t prev[8] = {0};
-    bool have_prev = false;
 
     while (1) {
         uint8_t chunk[64];
@@ -232,11 +269,7 @@ static void kbd_task(void *arg)
                 if (stream[1] == 0) {
                     uint8_t r[8];
                     memcpy(r, stream, 8);
-                    if (have_prev) {
-                        handle_report(r, prev);
-                    }
-                    memcpy(prev, r, 8);
-                    have_prev = true;
+                    kbd_feed_report(r);
                     memmove(stream, stream + 8, stream_len - 8);
                     stream_len -= 8;
                 } else {
@@ -254,10 +287,11 @@ static void kbd_task(void *arg)
 void kbd_start(void)
 {
     s_key_q = xQueueCreate(16, sizeof(uint32_t));
+    s_dec_mutex = xSemaphoreCreateMutex();
 
+#if CONFIG_CYBERDECK_KBD_SOURCE_UART || CONFIG_CYBERDECK_KBD_SOURCE_BOTH
 #if CONFIG_CYBERDECK_KBD_UART_RX_GPIO < 0
-    ESP_LOGE(TAG, "keyboard UART RX GPIO not configured (CYBERDECK_KBD_UART_RX_GPIO); keyboard disabled");
-    return;
+    ESP_LOGE(TAG, "keyboard UART RX GPIO not configured (CYBERDECK_KBD_UART_RX_GPIO); UART keyboard disabled");
 #else
     const uart_port_t port = (uart_port_t)CONFIG_CYBERDECK_KBD_UART_NUM;
     uart_config_t cfg = {
@@ -272,9 +306,14 @@ void kbd_start(void)
                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK ||
         uart_driver_install(port, 2048, 0, 0, NULL, 0) != ESP_OK) {
         ESP_LOGE(TAG, "UART %d init failed (RX GPIO %d)", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
-        return;
+    } else {
+        ESP_LOGI(TAG, "keyboard UART %d @115200, RX GPIO %d", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
+        xTaskCreate(kbd_task, "kbd", 4096, NULL, 4, NULL);
     }
-    ESP_LOGI(TAG, "keyboard UART %d @115200, RX GPIO %d", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
-    xTaskCreate(kbd_task, "kbd", 4096, NULL, 4, NULL);
+#endif
+#endif
+
+#if CONFIG_CYBERDECK_KBD_SOURCE_USB || CONFIG_CYBERDECK_KBD_SOURCE_BOTH
+    usbkbd_start();
 #endif
 }

@@ -25,6 +25,26 @@ config CYBERDECK_KBD_UART_RX_GPIO
     int "Keyboard UART RX GPIO (UART0 header is the console; see README TODO)"
     default -1
 
+choice CYBERDECK_KBD_SOURCE
+    prompt "Keyboard input source"
+    default CYBERDECK_KBD_SOURCE_UART
+    help
+        UART: the RP2040 keyboard emits HID boot reports over UART (see
+        ../README.md §Keyboard); needs CYBERDECK_KBD_UART_RX_GPIO.
+        USB: any USB HID keyboard (boot protocol) on the board's HS OTG
+        Type-C port; VBUS is hardwired to USB5V_IN, no power switch needed.
+        UART + USB: both decoders run; they share one report history.
+
+config CYBERDECK_KBD_SOURCE_UART
+    bool "UART (RP2040 HID boot reports)"
+
+config CYBERDECK_KBD_SOURCE_USB
+    bool "USB HID keyboard"
+
+config CYBERDECK_KBD_SOURCE_BOTH
+    bool "UART + USB"
+endchoice
+
 config CYBERDECK_BAT_ADC_GPIO
     int "Battery ADC GPIO (BAT_ADC net; -1 = disable voltage label)"
     default -1

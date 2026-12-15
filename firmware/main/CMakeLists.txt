@@ -5,6 +5,7 @@ idf_component_register(
         "display.c"
         "net.c"
         "kbd.c"
+        "usbkbd.c"
         "prov.c"
         "term.c"
         "sshmgr.c"
@@ -28,6 +29,8 @@ idf_component_register(
         esp_driver_uart
         esp_driver_ledc
         esp_timer
+        usb
+        usb_host_hid
 )
 
 # lv_font_conv --format lvgl output includes "lvgl.h" when this is defined.

@@ -57,6 +57,28 @@ hardware. Non-fatal: LVGL full-screen buffer alloc failed under the default
 TRIPLE_PARTIAL (1.2 MB internal-RAM partial buffer) → now DOUBLE_FULL (panel
 FBs as draw buffers), no fallback; keyboard RX GPIO still unresolved.
 USB-only power drops off the bus intermittently — battery/powered hub advised.
+2026-12-15: **USB HID keyboard** (`usbkbd.c`, registry `espressif/usb_host_hid`
+1.2.1 on the vendored `espressif/usb` 1.6.1 host stack) — boot-protocol reports
+from any keyboard on the HS OTG Type-C port feed the existing decoder via
+`kbd_feed_report()`; `CYBERDECK_KBD_SOURCE` menuconfig choice (UART default /
+USB / both), `sdkconfig.defaults` now selects USB. Build green, `cyberdeck.bin`
+2,308,240 B (72% of app partition free). 2026-12-15 (on-target, Apple
+05AC:024F): three fixes — (1) `root_port_unpowered` must stay false (it gates
+`hub_root_start()` itself, not just a GPIO; true → root hub never starts → no
+enumeration), (2) key repeats: Apple shuffles 6KRO slots between reports →
+positional diff re-emitted → `handle_report` now uses set membership,
+(3) WiFi: `esp_wifi_connect()` while associated returns ESP_OK then stalls
+the state machine silently → `net_connect` disconnects explicitly and waits
+for the STA_DISCONNECTED event (2 s cap) before reconnecting; retry timer
+guards against reconnect-while-associated. Also fixed a pre-existing boot
+bug: `sshm_next_event` returned instantly while sshm was deferred (wizard
+state) → `ui_task` spun at priority 4 → IDLE starved → task WDT reboot loop
+(~30 s); it now yields. And the wizard's "connection failed" despite a real
+L2 connection: the default STA netif was never created (`esp_netif_init` only
+inits the layer) → no DHCP → no IP → no GOT_IP; `esp_netif_create_default_wifi_sta()`
+(now before `esp_wifi_init`) fixes it — verified: `got IP` 3.2 s after boot.
+Verified: boot clean, keyboard types without repeats, WiFi reconnect ~400 ms,
+DHCP/IP up.
 
 ## Configuration
 

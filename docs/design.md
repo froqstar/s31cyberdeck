@@ -41,7 +41,7 @@ Boot: ROM → ESP-IDF 2nd stage → loader (hart 0, ESP-Hosted radio) → OpenSB
 - SSH via **libssh2-esp** (mbedTLS; targets esp32/s3, **not s31-verified**; IDF-version-fragile).
 - ~~WireGuard via trombik/esp_wireguard~~ → **2026-12-10: VPN = MicroLink/Tailscale** (registry component `camm2325/microlink`; bundles its own WireGuard-lwIP data plane; plain WireGuard dropped — see Spike log 2026-12-10).
 - Build the **LVGL terminal** (VT100/escape handling around libssh2 channels).
-- USB keyboard would need a custom HID host driver (no built-in class) → **prefer UART**.
+- USB keyboard would need a custom HID host driver (no built-in class) → **prefer UART**. *(2026-12-15: gap closed — `espressif/usb_host_hid` boot-protocol driver, see Keyboard § below.)*
 
 **RAM:** app ~4–7 MiB of 16 MiB PSRAM; plenty of headroom.
 **Boot:** instant (sub-second). **Power:** best (FreeRTOS light sleep). Single purpose-built firmware.
@@ -55,6 +55,7 @@ Boot: ROM → ESP-IDF 2nd stage → loader (hart 0, ESP-Hosted radio) → OpenSB
   - Linux deck: ~50-line uinput daemon (`/dev/ttySx` → `/dev/uinput`; `INPUT_UINPUT`+`INPUT_KEYBOARD`): parses the 8-byte report → HID-usage→Linux-keycode table → `EV_KEY`+`EV_SYN`.
   - Bare-metal deck: FreeRTOS task reads UART → decodes report (diff → press/release) → feeds LVGL terminal widget / `lv_group` key events.
 - **USB HID:** only if Linux + hotplug wanted (usbhid trivial; bare-metal HID-host gap; keyboard MCU must be a USB device).
+  - **2026-12-15 update — implemented for the bare-metal deck too:** `usbkbd.c` on registry `espressif/usb_host_hid` (boot protocol, subclass 0x01/proto 0x01 interfaces only) on the HS OTG Type-C port; VBUS hardwired to USB5V_IN (no switch). Raw 8-byte reports feed the same decoder as UART (`kbd_feed_report`, shared prev-history + mutex). Source = `CYBERDECK_KBD_SOURCE` menuconfig choice (UART default / USB / both). Caveats: boot protocol = 6KRO; keyboards without a boot interface are ignored (logged).
 - **GPIO matrix:** eats ~10 GPIOs (scarce on the 7"); `gpio-keys` on Linux / trivial scan on bare metal.
 - **Keyboard MCU (2026-12-09, rev 2 — 14×5):** RP2040 (30 GPIO; Pico breaks out ~28) + 70-key matrix = 14 cols + 5 rows + UART TX = **20 GPIO → fits with margin**. No sleep/wake on the keyboard side: the rail switch power-cycles it (see wake note below). TCA8418 scanner (8×10=80 keys, I²C+INT) too narrow for 14-col matrix. ESP32-C3: wake=reboot, breakout pins too few. BOM: RP2040 board + 70 switches (diodes OPTIONAL — see below).
 - **Matrix diodes OPTIONAL (2026-12-09):** the 70× 1N4148 are purely **anti-ghosting**, not for wake. A ghost appears only when **3+ keys are held simultaneously in an L-pattern** (two-in-a-row + two-in-a-column sharing a corner → phantom 4th key); the diode blocks the reverse-current path. 1-key, **2-key combos (Ctrl+C, Shift+letter) and sequential chords never ghost**. Terminal/SSH deck types keys in sequence holding ≤2 → ghosting ~never → **ship a bare diode-less matrix** (simpler, all-perfboard). Keep diodes only if reliable 3+ key rollover is ever needed (gaming/emacs/vim chords). **Wake: unnecessary** — the rail switch power-cycles the keyboard (off in sleep → fresh RP2040 boot ~73 ms on wake), so drop the dormant+GPIO-wake/diode-OR-of-rows scheme; matrix = 14 cols + 5 rows + UART TX = 20 RP2040 GPIOs (rev 2, 14×5 layout).

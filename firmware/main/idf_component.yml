@@ -7,3 +7,4 @@ dependencies:
   lvgl/lvgl: "==9.6.0"
   david-cermak/libssh: "==0.12.2"
   camm2325/microlink: "^2.3.0"
+  espressif/usb_host_hid: "^1.2.1"

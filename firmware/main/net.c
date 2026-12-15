@@ -15,6 +15,8 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "nvs_flash.h"
 
 #include "net.h"
@@ -54,6 +56,9 @@ static struct {
 static int s_scan_n = 0;
 
 static bool s_connected = false;
+static bool s_associated = false; /* L2 association (may precede GOT_IP) */
+static EventGroupHandle_t s_wifi_eg;
+#define WIFI_EVT_DISCONN BIT0
 static char s_cur_ssid[SSID_MAX + 1] = "";
 static int s_cur_rssi = 0;
 
@@ -179,6 +184,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         wifi_connect_first();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        s_associated = true;
         wifi_ap_record_t info;
         if (esp_wifi_sta_get_ap_info(&info) == ESP_OK) {
             snprintf(s_cur_ssid, sizeof(s_cur_ssid), "%s", (const char *)info.ssid);
@@ -188,8 +194,12 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = data;
         s_connected = false;
+        s_associated = false;
         s_cur_ssid[0] = '\0';
         s_cur_rssi = 0;
+        if (s_wifi_eg) {
+            xEventGroupSetBits(s_wifi_eg, WIFI_EVT_DISCONN);
+        }
         ESP_LOGW(TAG, "disconnected (reason %d); retry in %d ms", d ? d->reason : -1, RETRY_MS);
         esp_timer_start_once((esp_timer_handle_t)arg, RETRY_MS * 1000);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -218,6 +228,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 static void on_retry_timer(void *arg)
 {
     (void)arg;
+    if (s_associated) {
+        return; /* already reconnected (net_connect raced this retry) */
+    }
     wifi_apply_config();
     esp_wifi_connect();
 }
@@ -233,6 +246,14 @@ esp_err_t net_init(void)
 
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(esp_netif_init());
+    /* Default STA netif must exist BEFORE esp_wifi_init: without it the driver
+     * associates but nothing runs DHCP → no IP → no GOT_IP ever (wizard then
+     * times out with "connection failed" despite a real L2 connection). */
+    if (esp_netif_create_default_wifi_sta() == NULL) {
+        ESP_LOGE(TAG, "wifi sta netif");
+        return ESP_FAIL;
+    }
+    s_wifi_eg = xEventGroupCreate();
     wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_RETURN_ON_ERROR(esp_wifi_init(&wcfg), TAG, "wifi init");
 
@@ -334,6 +355,18 @@ esp_err_t net_connect(const char *ssid, const char *pass)
         }
     }
     copy_str((char *)wc.sta.password, sizeof(wc.sta.password), pw);
+    if (s_associated) {
+        /* esp_wifi_connect() while associated stalls the state machine on this
+         * target (driver logs "disconnect before connecting" then goes silent):
+         * disconnect explicitly and wait for the event before reconnecting. */
+        xEventGroupClearBits(s_wifi_eg, WIFI_EVT_DISCONN);
+        esp_wifi_disconnect();
+        EventBits_t bits = xEventGroupWaitBits(s_wifi_eg, WIFI_EVT_DISCONN,
+                                               pdTRUE, pdFALSE, pdMS_TO_TICKS(2000));
+        if (!(bits & WIFI_EVT_DISCONN)) {
+            ESP_LOGW(TAG, "disconnect did not settle in 2 s; reconnecting anyway");
+        }
+    }
     esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wc);
     if (err == ESP_OK) {
         err = esp_wifi_connect();

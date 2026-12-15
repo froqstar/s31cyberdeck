@@ -13,13 +13,15 @@ ESP32-S31 (Guition **JC1060F570C**, 7") **thin-client cyberdeck**: display + DIY
 - **Multi-session terminal** — per-machine SSH session, tmux views as channels inside it (`tmux new -A -s`), tiled split view, VT100/SGR-256 emulation, reconnect with tmux state restore.
 - **First-boot wizard** — device name, WiFi, and tailnet pairing (interactive-login QR on the device itself) before anything else runs.
 - **UART keyboard** — RP2040 scans a 14×5, 70-key matrix and emits USB HID boot reports over UART; the deck needs no USB stack. Power: 1S Li-ion, reed-switch open/closed states with a switched keyboard rail (details in [design doc](docs/design.md)).
+- **USB HID keyboard** — until the RP2040 board exists, any USB keyboard works on the HS OTG Type-C port (boot protocol, `usbkbd.c`); source selectable in menuconfig (`CYBERDECK_KBD_SOURCE`: UART / USB / both).
 
 ## Status
 
 - ✅ Firmware builds green for `esp32s31` / IDF 6.1.1 (`cyberdeck.bin` ~2.2 MB, 74% of the 8 MB app partition free).
 - ✅ Native Linux sim of the same firmware: headless UI sim renders every screen; the SSH path self-tests end-to-end against a local sshd using the exact in-memory pubkey-auth sequence — **PASS**.
 - ✅ First hardware run 2026-12-14: board attached, firmware boots clean, first-boot wizard renders on the 7" panel (two boot bugs fixed on-target: missing event-loop creation + `sys_evt` stack overflow; see [firmware/README.md](firmware/README.md)).
-- ⚠ On-target runtime (tailnet peer discovery, first-connect latency, NVS key round-trip, WiFi runtime) still unverified — wizard is up, but no network configured yet.
+- ⚠ On-target runtime: WiFi + DHCP verified 2026-12-15 (connects, `got IP` ~3 s; wizard "connection failed" was a missing STA netif — fixed). Tailnet peer discovery, SSH session, NVS key round-trip still unverified — pairing pending.
+- ✅ USB HID keyboard support (boot protocol, HS OTG port) — verified on-target 2026-12-15 (Apple 05AC:024F: boot keyboard iface subclass 01/proto 01 opened, second iface proto 02 skipped).
 
 ## Hardware
 

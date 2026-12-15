@@ -6,14 +6,20 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
-/* UART keyboard input: 8-byte USB HID boot reports (see ../README.md §Keyboard).
+/* UART + USB keyboard input: 8-byte USB HID boot reports (see ../README.md §Keyboard).
  * Byte 0 = modifier bitmask (LCtrl 0x01, LShift 0x02, LAlt 0x04, LGUI 0x08,
  * RCtrl 0x10, RShift 0x20, RAlt 0x40, RGUI 0x80), byte 1 = reserved 0,
  * bytes 2-7 = up to 6 keycodes (Usage IDs, Keyboard & Keypad page 0x07).
  * Arrow/PgU/PgD usage IDs per HID Usage Tables v1.21: Right 0x4F, Left 0x50,
- * Down 0x51, Up 0x52, PageUp 0x4B, PageDown 0x4E. */
+ * Down 0x51, Up 0x52, PageUp 0x4B, PageDown 0x4E.
+ * Sources: UART task (this module) and USB HID driver (usbkbd.c), both feed
+ * kbd_feed_report(). */
 
 void kbd_start(void); /* no-op (with error log) when the RX GPIO is unset */
+
+/* Feed one 8-byte boot report from any source; diffed against the previous
+ * report of the shared history (safe from multiple producer contexts). */
+void kbd_feed_report(const uint8_t r[8]);
 
 /* Routing mode: overlay=true → keys go to the LVGL group (focus nav / text
  * input); false → keys become terminal byte streams for the active tab. */
