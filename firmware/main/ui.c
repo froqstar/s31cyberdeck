@@ -1404,8 +1404,22 @@ static void wifi_forget_cb(lv_event_t *e)
     rebuild_wifi_list();
 }
 
+static void wifi_close_cb(lv_event_t *e)
+{
+    (void)e;
+    if (wifi_win) {
+        lv_obj_del(wifi_win);
+        wifi_win = NULL;
+        wifi_list = NULL;
+    }
+    set_overlay(false);
+}
+
 static void wifi_open_cb(lv_event_t *e)
 {
+    if (wifi_win) {
+        return; /* picker already open */
+    }
     open_wifi_dialog();
 }
 
@@ -1513,8 +1527,20 @@ static void open_wifi_dialog(void)
     wifi_win = make_panel(360, 400);
     lv_obj_set_flex_flow(wifi_win, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_all(wifi_win, 8, 0);
-    lv_obj_t *hdr = mk_label(wifi_win, "wifi networks");
+    /* header row: back arrow (closes) + title — same pattern as the ssh key
+     * panel; without it the picker had no way to leave without connecting. */
+    lv_obj_t *hdr = lv_obj_create(wifi_win);
     lv_obj_set_width(hdr, LV_PCT(100));
+    lv_obj_set_height(hdr, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hdr, 0, 0);
+    lv_obj_set_style_pad_all(hdr, 0, 0);
+    lv_obj_t *back = mk_icon_btn(hdr, MDI_ARROW_LEFT, C_BTN, C_FG, wifi_close_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
+    lv_obj_t *title = mk_label(hdr, "wifi networks");
+    lv_obj_set_flex_grow(title, 1);
+    lv_obj_set_style_align(title, LV_ALIGN_LEFT_MID, 0);
     wifi_list = lv_obj_create(wifi_win);
     lv_obj_set_width(wifi_list, LV_PCT(100));
     lv_obj_set_flex_grow(wifi_list, 1);
@@ -1525,6 +1551,9 @@ static void open_wifi_dialog(void)
     rebuild_wifi_list();
     net_scan_start(); /* refresh cache; list rebuilds every 2 s while open */
     set_overlay(true);
+    if (grp) {
+        lv_group_focus_obj(back);
+    }
 }
 
 /* ---- ssh public key panel ---- */
