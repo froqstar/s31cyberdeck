@@ -97,7 +97,13 @@ sock_utils `getnameinfo()` only accepts the POSIX 0x1 → `EAI_BADFLAGS` →
 refetch — managed_components is gitignored); (4) first tap then panicked:
 the ssh task's 12 KB stack overflowed in libssh's known_hosts read (two
 8 KB `MAX_LINE_SIZE` buffers stacked) → TLSF assert / stack protection
-fault → `TASK_STACK` 32 KB.
+fault → `TASK_STACK` 32 KB. Then the dropdown hung past connect: tmux
+writes "no server running" to **stderr**, and libssh's
+`ssh_channel_is_eof()` stays false while *any* stream has unread data —
+the unread stderr wedged every EOF check → drain stderr before the checks
+(listing + tab loops); plus a 10 s cap on a listing so a wedged command
+errors instead of hanging. Verified: listing completes in 40 ms, SESSIONS
+event reaches the UI.
 
 ## Configuration
 

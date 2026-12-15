@@ -1831,6 +1831,8 @@ static void handle_event(const sshm_ev_t *ev)
         }
         break;
     case SSHM_SESSIONS:
+        ESP_LOGI("ui", "sessions ev: host=%d n=%d (dd_hi=%d state=%d)",
+                 ev->host, ev->n_sessions, dd_hi, (int)dd_state);
         if (ev->host == dd_hi && dd_state == DD_AWAIT) {
             s_n_sessions = ev->n_sessions;
             for (int i = 0; i < s_n_sessions; i++) {
@@ -1872,6 +1874,9 @@ static void ui_task(void *arg)
             if (lvgl_display_lock(300)) {
                 handle_event(&ev);
                 lvgl_display_unlock();
+            } else {
+                ESP_LOGW("ui", "display lock busy — event type %d dropped",
+                         (int)ev.type);
             }
         }
         int64_t now = esp_timer_get_time();

@@ -35,6 +35,7 @@ static const char *TAG = "sshmgr";
 #define RECONNECT_MIN_MS 1000
 #define RECONNECT_MAX_MS 30000
 #define RETRY_DELAY_MS 2000 /* backoff before the one retry on a cold connect */
+#define LIST_TIMEOUT_US 10000000 /* hard cap on a `tmux ls` listing */
 
 typedef struct {
     int host;
@@ -58,6 +59,8 @@ typedef struct {
     /* non-blocking `tmux ls` listing state */
     ssh_channel list_ch;
     bool listing;
+    int64_t list_t0; /* listing start; hard timeout (a hung tmux ls must
+                      * not wedge the dropdown forever — no EOF arrives) */
     char *list_acc;
     int list_acc_len;
 } host_t;
@@ -341,13 +344,33 @@ static void listing_finalize(host_t *h, bool ok)
     }
     h->listing = false;
     h->list_acc_len = 0;
+    ESP_LOGI(TAG, "h%d: listing done ok=%d n=%d", h->host, ok, ev.n_sessions);
     post_ev(&ev);
+}
+
+/* Drain stderr of a channel (discard): ssh_channel_is_eof() stays false while
+ * ANY stream has unread data — tmux writes its diagnostics ("no server
+ * running…") to stderr, so an unread stderr wedges every EOF check. */
+static void drain_stderr(ssh_channel ch)
+{
+    char sink[128];
+    for (int i = 0; i < 64; i++) { /* bounded per call; continue next tick */
+        if (ssh_channel_read_timeout(ch, sink, sizeof(sink), 1, 10) <= 0) {
+            return;
+        }
+    }
 }
 
 /* Drain a few bytes of the pending `tmux ls` per call; never blocks the task. */
 static void service_listing(host_t *h)
 {
     if (!h->listing || !h->list_ch || !h->list_acc) {
+        return;
+    }
+    if (esp_timer_get_time() - h->list_t0 > LIST_TIMEOUT_US) {
+        ESP_LOGW(TAG, "h%d: tmux ls timed out (ssh err: %s)", h->host,
+                 h->ses ? ssh_get_error(h->ses) : "?");
+        listing_finalize(h, false);
         return;
     }
     int cap = SSHM_DATA_MAX;
@@ -361,16 +384,17 @@ static void service_listing(host_t *h)
         h->list_acc_len += n;
         return; /* keep reading on the next poll */
     }
-    if (ssh_channel_is_eof(h->list_ch) || ssh_channel_is_closed(h->list_ch)) {
-        listing_finalize(h, true); /* tmux ls finished; parse what we have */
-        return;
-    }
     if (n == SSH_ERROR) {
         listing_finalize(h, false); /* real error */
         return;
     }
-    /* n == 0 (timeout) or SSH_AGAIN (no data yet), channel alive: wait. */
-    return;
+    /* n == 0: stdout quiet — drain stderr, then the EOF checks can see it. */
+    drain_stderr(h->list_ch);
+    if (ssh_channel_is_eof(h->list_ch) || ssh_channel_is_closed(h->list_ch)) {
+        listing_finalize(h, true); /* tmux ls finished; parse what we have */
+        return;
+    }
+    /* no data yet, channel alive: wait. */
 }
 
 /* ---------- command handling ---------- */
@@ -411,9 +435,11 @@ static void handle_cmd(host_t *h, cmd_t *cmd)
             post_ev(&ev);
             return;
         }
+        ESP_LOGI(TAG, "h%d: tmux ls exec ok, draining", h->host);
         /* Do not read here: results arrive incrementally via service_listing. */
         h->list_ch = ch;
         h->listing = true;
+        h->list_t0 = esp_timer_get_time();
         h->list_acc_len = 0;
         return;
     }
@@ -543,7 +569,9 @@ static void host_task(void *arg)
                 post_ev(&dev);
             } else {
                 /* n == 0 (timeout) or SSH_AGAIN (no data yet, retry): the channel
-                 * is fine — only tear it down if it is actually EOF/closed. */
+                 * is fine — only tear it down if it is actually EOF/closed.
+                 * Drain stderr first: unread stderr keeps is_eof() false. */
+                drain_stderr(c->ch);
                 if (ssh_channel_is_eof(c->ch) || ssh_channel_is_closed(c->ch)) {
                     chan_release(h, c);
                     c->wanted = false;
