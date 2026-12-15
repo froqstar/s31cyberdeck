@@ -39,5 +39,7 @@ CONFIG_LV_USE_QRCODE=y
 # (.bitmap_format = 1); without this LVGL refuses the glyphs -> blank icons.
 CONFIG_LV_USE_FONT_COMPRESSED=y
 # On-panel FPS/CPU overlay while chasing the render bottleneck (btop felt
-# slow); drop once perf is sorted — it costs a little per redraw.
+# slow); drop once perf is sorted — it costs a little per redraw. PERF_MONITOR
+# is inside "if LV_USE_SYSMON", so SYSMON must be on too.
+CONFIG_LV_USE_SYSMON=y
 CONFIG_LV_USE_PERF_MONITOR=y
