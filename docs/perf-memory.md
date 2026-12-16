@@ -194,6 +194,12 @@ each) + u8 attr = 10 B → 46080 B/screen. Split view: 85 cols (spleen12).
    commit). Do not retry bypass without a word-aligned SRAM staging +
    DMA-burst design that beats LVGL's own flush path — §4's gate failure
    already pointed this way.
+   **RESULT (PSRAM clock A/B, 2026-12-16, on-device autotest):** octal PSRAM
+   200 → 250 MHz (`CONFIG_SPIRAM_SPEED_250M=y`): draw_avg mean 116.9 →
+   104.0 ms (**~11 %**), max 137 → 112 ms, zero instability over 100 s.
+   Clock speed is a real lever (framebuffer writes are on the blend critical
+   path) even though read-side experiments (§XIP, glyph locality) were flat —
+   writes, not reads, were the bandwidth-bound side. Kept.
 3. **FETCH_INSTRUCTIONS=n** experiment (§3.4) — one sdkconfig flip, autotest
    re-run, compare draw_avg.
 4. **SRAM line-buffer flush experiment** — assemble one terminal line in a

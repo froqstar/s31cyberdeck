@@ -26,3 +26,8 @@ CONFIG_CYBERDECK_KBD_SOURCE_USB=y
 # client data — NULL for the WG netif → callback skipped). Drop once
 # upstream ships a fix.
 CONFIG_LWIP_PPP_SUPPORT=y
+
+# Octal PSRAM at 250 MHz: ~11% draw_avg win over 200 MHz (framebuffer
+# writes are on the blend critical path; see docs/perf-memory.md).
+# Stable over 100 s btop autotest, no cache/MSPI errors.
+CONFIG_SPIRAM_SPEED_250M=y
