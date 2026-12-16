@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include <libssh/libssh.h>
@@ -97,9 +98,11 @@ static void *s_ev_store;
 static void *s_cmd_store[MAX_HOSTS];
 
 /* Runtime host list, filled from the tailnet peer table by sshm_set_hosts()
- * (see ml.c). Empty until MicroLink reports online peers. */
+ * (see ml.c). Empty until MicroLink reports online peers. Written from the
+ * microlink task, read from ssh tasks + ui_task → mutex-guarded. */
 static ssh_host_t s_host_list[MAX_HOSTS];
 static int s_host_n;
+static SemaphoreHandle_t s_host_lock;
 
 typedef struct {
     enum { CMD_LIST, CMD_OPEN, CMD_CLOSE, CMD_INPUT, CMD_RESIZE } op;
@@ -114,6 +117,13 @@ typedef struct {
 static void post_ev(const sshm_ev_t *ev)
 {
     if (s_evq == NULL) {
+        /* Queue creation failed at sshm_init: every event is lost from here —
+         * log once, loudly, instead of silently half-disabling SSH. */
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            ESP_LOGE(TAG, "event queue unavailable — SSH events dropped");
+        }
         return;
     }
     if (xQueueSend(s_evq, ev, 0) != pdTRUE) {
@@ -178,14 +188,20 @@ static int host_connect(host_t *h)
         if (h->ses == NULL) {
             return -1;
         }
-        ssh_options_set(h->ses, SSH_OPTIONS_HOST, hc->addr);
-        ssh_options_set(h->ses, SSH_OPTIONS_PORT, &port);
-        ssh_options_set(h->ses, SSH_OPTIONS_USER, hc->user);
-        ssh_options_set(h->ses, SSH_OPTIONS_TIMEOUT, &timeout);
-        ssh_options_set(h->ses, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
-        ssh_options_set(h->ses, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
-        ssh_options_set(h->ses, SSH_OPTIONS_PUBKEY_AUTH, &on);
-        ssh_options_set(h->ses, SSH_OPTIONS_PROCESS_CONFIG, &no_config);
+        /* Option-set failures here mean a malformed host entry — log, don't
+         * abort: ssh_connect() will fail loudly anyway. */
+        int orc = 0;
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_HOST, hc->addr);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_PORT, &port);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_USER, hc->user);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_TIMEOUT, &timeout);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_PUBKEY_AUTH, &on);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_PROCESS_CONFIG, &no_config);
+        if (orc != SSH_OK) {
+            ESP_LOGW(TAG, "h%d option set: %s", h->host, ssh_get_error(h->ses));
+        }
 
         int rc = ssh_connect(h->ses);
         if (rc == SSH_OK) {
@@ -780,9 +796,13 @@ static void host_task(void *arg)
                         /* Queue full: hold in the ring (tab + data). Never
                          * block the SSH read — libssh buffers behind us and
                          * the UI catches up in one coalesced render. Ring
-                         * full (sustained overload): overwrite oldest, loud. */
+                         * full (sustained overload): overwrite oldest, loud.
+                         * No ring (alloc failed): drop, loud. */
                         pend_rec_t *ring = (pend_rec_t *)h->pend;
-                        if (h->pend_count < PEND_CAP) {
+                        if (ring == NULL) {
+                            ESP_LOGW(TAG, "h%d queue full, chunk dropped (no pend ring)",
+                                     h->host);
+                        } else if (h->pend_count < PEND_CAP) {
                             pend_rec_t *r = &ring[(h->pend_head + h->pend_count) % PEND_CAP];
                             r->tab = c->tab;
                             r->len = n;
@@ -857,9 +877,7 @@ static void host_task(void *arg)
         }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
-
-    h->task = NULL;
-    vTaskDelete(NULL);
+    /* not reached: the loop above never returns */
 }
 
 static void ensure_task(host_t *h)
@@ -912,10 +930,19 @@ void sshm_set_hosts(const ssh_host_t *hosts, int n)
     if (n > MAX_HOSTS) {
         n = MAX_HOSTS;
     }
+    if (s_host_lock == NULL) {
+        s_host_lock = xSemaphoreCreateMutex();
+    }
+    if (s_host_lock) {
+        xSemaphoreTake(s_host_lock, portMAX_DELAY);
+    }
     for (int i = 0; i < n; i++) {
         s_host_list[i] = hosts[i];
     }
     s_host_n = n;
+    if (s_host_lock) {
+        xSemaphoreGive(s_host_lock);
+    }
 }
 
 int sshm_host_count(void)
@@ -929,6 +956,27 @@ const ssh_host_t *sshm_host_get(int idx)
         return NULL;
     }
     return &s_host_list[idx];
+}
+
+bool sshm_host_copy(int idx, ssh_host_t *out)
+{
+    if (idx < 0 || idx >= s_host_n || out == NULL) {
+        return false;
+    }
+    if (s_host_lock) {
+        xSemaphoreTake(s_host_lock, portMAX_DELAY);
+    }
+    if (idx >= s_host_n) { /* replaced/shrunk while waiting */
+        if (s_host_lock) {
+            xSemaphoreGive(s_host_lock);
+        }
+        return false;
+    }
+    *out = s_host_list[idx];
+    if (s_host_lock) {
+        xSemaphoreGive(s_host_lock);
+    }
+    return true;
 }
 
 void sshm_init(void)
@@ -963,6 +1011,11 @@ void sshm_init(void)
         s_hosts[i].list_acc = heap_caps_malloc(SSHM_DATA_MAX, MALLOC_CAP_SPIRAM);
         s_hosts[i].pend = heap_caps_malloc(PEND_CAP * sizeof(pend_rec_t),
                                            MALLOC_CAP_SPIRAM);
+        if (s_hosts[i].pend == NULL) {
+            /* No backpressure ring: queue-full chunks drop with a warning
+             * instead of NULL-derefing the flush/store paths. */
+            ESP_LOGW(TAG, "h%d pend ring alloc failed — queue-full data will drop", i);
+        }
     }
     sshkey_load(); /* on-device SSH identity (NVS); generated on first use */
 }
@@ -1017,6 +1070,8 @@ bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows,
     cmd->rows = rows;
     size_t sl = session ? strlen(session) : 0;
     if (sl >= SSHM_SESS_LEN) {
+        ESP_LOGW(TAG, "h%d session name truncated to %d chars", host,
+                 SSHM_SESS_LEN - 1);
         sl = SSHM_SESS_LEN - 1;
     }
     if (sl > 0) {
@@ -1055,6 +1110,10 @@ void sshm_send_input(int host, int tab, const uint8_t *data, int len)
     if (cmd == NULL) {
         ESP_LOGE(TAG, "h%d cmd alloc failed", host);
         return;
+    }
+    if (len > SSHM_DATA_MAX) {
+        ESP_LOGW(TAG, "h%d input truncated %d→%d", host, len, SSHM_DATA_MAX);
+        len = SSHM_DATA_MAX;
     }
     cmd->op = CMD_INPUT;
     cmd->tab = tab;

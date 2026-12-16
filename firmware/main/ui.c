@@ -106,7 +106,7 @@ static lv_obj_t *wifi_win = NULL, *wifi_list = NULL;
 static lv_obj_t *wifi_pwd_win = NULL, *wifi_pwd_area = NULL;
 static int wifi_pwd_i = -1;
 static char wifi_pwd_ssid[33] = "";
-#define WIFI_SCAN_MAX 12
+#define WIFI_SCAN_MAX NET_SCAN_MAX
 static char s_scan_ssids[WIFI_SCAN_MAX][33];
 static bool s_scan_known[WIFI_SCAN_MAX];
 static int s_scan_n = 0;
@@ -458,8 +458,10 @@ static void add_tab(int hi, const char *session, int p, bool tmux)
     tabs[n_tabs].term = term_create(termbox[p], cols, rows, term_font(p));
     n_tabs++;
     activate_tab(n_tabs - 1);
-    sshm_open_tab(hi, tabs[n_tabs - 1].tid, tmux ? session : NULL, cols, rows,
-                  tmux);
+    if (!sshm_open_tab(hi, tabs[n_tabs - 1].tid, tmux ? session : NULL, cols,
+                       rows, tmux)) {
+        ESP_LOGW("ui", "open_tab queue failed (host %d)", hi);
+    }
 }
 
 /* ---- split / active pane ---- */
@@ -1104,7 +1106,6 @@ static void prov_identity_next_cb(lv_event_t *e)
     char pw[PROV_PW_MAX + 1];
     lv_snprintf(name, sizeof(name), "%s", lv_textarea_get_text(prov_name_in));
     lv_snprintf(pw, sizeof(pw), "%s", lv_textarea_get_text(prov_pw_in));
-    fprintf(stderr, "[dbg] next_cb name=[%s] pw=[%s]\n", name, pw);
     if (!name[0] || !pw[0]) {
         prov_show_err("both fields are required");
         return;
@@ -1871,8 +1872,6 @@ static void refresh_topbar(void)
     }
 }
 
-/* ---- error dialog forward (used by event handling) ---- */
-
 /* ---- keyboard indev ---- */
 
 /* LVGL only counts a keypad press on a RELEASED->PRESSED transition, so two
@@ -2154,8 +2153,11 @@ static void ui_task(void *arg)
              * the worker releases the lock. Drain the WHOLE queue under one
              * lock: per-event lock/unlock lets the adapter render between
              * chunks of one btop burst (full-widget redraw per chunk → lock
-             * held long → queue backs up → drops). One batch, one render. */
+             * held long → queue backs up → drops). One batch, one render.
+             * Yield between tries: a bare spin at our priority would starve
+             * idle (and the lock holder) if the adapter ever wedges. */
             while (!lvgl_display_lock(100)) {
+                vTaskDelay(pdMS_TO_TICKS(1));
             }
             handle_event(&ev);
             while (sshm_next_event(&ev, 0)) {
@@ -2178,10 +2180,14 @@ static void ui_task(void *arg)
                 lvgl_display_unlock();
             }
         }
-        if (wifi_win && now - last_wifi > 2000000LL) {
+        if (now - last_wifi > 2000000LL) {
             last_wifi = now;
             if (lvgl_display_lock(100)) {
-                rebuild_wifi_list();
+                /* wifi_win is written by adapter-task callbacks under the
+                 * same lock — check it here, not outside. */
+                if (wifi_win) {
+                    rebuild_wifi_list();
+                }
                 lvgl_display_unlock();
             }
         }
@@ -2228,20 +2234,33 @@ static void ui_task(void *arg)
     }
 }
 
-/* keyboard terminal bytes → active tab (ui task context via queue) */
+/* keyboard terminal bytes → active tab */
 static void kbd_term_cb(const uint8_t *data, int len)
 {
-    /* Routed through the ui task: send directly to sshmgr (thread-safe queues) */
-    int p = cur_pane;
-    int idx = active_tab[p];
-    if (idx < 0 || idx >= n_tabs) {
+    /* Runs on the kbd/USB task: snapshot the active tab under the display
+     * lock (ui_task + adapter callbacks mutate it there), then queue the
+     * input (sshmgr queues are thread-safe). */
+    if (!lvgl_display_lock(100)) {
+        ESP_LOGW("ui", "kbd input dropped (display lock busy)");
         return;
     }
-    sshm_send_input(tabs[idx].host, tabs[idx].tid, data, len);
+    int p = cur_pane;
+    int idx = active_tab[p];
+    int host = -1, tid = -1;
+    if (idx >= 0 && idx < n_tabs) {
+        host = tabs[idx].host;
+        tid = tabs[idx].tid;
+    }
+    lvgl_display_unlock();
+    if (host < 0) {
+        return;
+    }
+    sshm_send_input(host, tid, data, len);
 }
 
-/* Shift+Up/Down/PgUp/PgDn → scroll the active tab's scrollback. Called from the
- * kbd task, so take the display lock before touching the terminal widget. */
+/* Shift+Up/Down/PgUp/PgDn → scroll the active tab. Scrollback is a future
+ * feature (term_scroll is currently a no-op); the wiring stays so re-enabling
+ * it is a term.c-only change. Called from the kbd task: display lock first. */
 static void kbd_scroll_cb(int dir, int page)
 {
     if (!lvgl_display_lock(100)) {
@@ -2262,7 +2281,7 @@ void ui_init(void)
      * whole UI under the display lock, else the worker's lv_timer_handler
      * renders the half-built tree (style/obj corruption at boot). */
     if (!lvgl_display_lock(-1)) {
-        ESP_LOGE("ui", "display lock failed at init");
+        ESP_LOGE("ui", "display lock failed at init — UI not built");
         return;
     }
     grp = lv_group_create();
@@ -2298,5 +2317,7 @@ void ui_init(void)
 
     /* Priority 6 = the LVGL worker's: the event drain (batch feed + resize)
      * must never queue behind rendering during btop bursts. */
-    xTaskCreate(ui_task, "ui", 8192, NULL, 6, NULL);
+    if (xTaskCreate(ui_task, "ui", 8192, NULL, 6, NULL) != pdPASS) {
+        ESP_LOGE("ui", "ui task create failed");
+    }
 }

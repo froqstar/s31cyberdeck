@@ -17,6 +17,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "nvs_flash.h"
 
 #include "net.h"
@@ -54,6 +55,8 @@ static struct {
     bool known;
 } s_scan[SCAN_MAX];
 static int s_scan_n = 0;
+/* Guards s_scan/s_scan_n (written on the sys_evt task, read by ui_task). */
+static SemaphoreHandle_t s_scan_lock;
 
 static bool s_connected = false;
 static bool s_associated = false; /* L2 association (may precede GOT_IP) */
@@ -92,18 +95,26 @@ static void known_store(void)
 {
     nvs_handle_t h;
     if (nvs_open("netkn", NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGE(TAG, "known-net store: NVS open failed");
         return;
     }
-    nvs_set_u8(h, "n", s_known_n);
-    for (int i = 0; i < s_known_n; i++) {
+    esp_err_t e = nvs_set_u8(h, "n", s_known_n);
+    for (int i = 0; i < s_known_n && e == ESP_OK; i++) {
         char key[16];
         snprintf(key, sizeof(key), "s%d", i);
-        nvs_set_str(h, key, s_known[i].ssid);
+        e = nvs_set_str(h, key, s_known[i].ssid);
         snprintf(key, sizeof(key), "p%d", i);
-        nvs_set_str(h, key, s_known[i].pw);
+        if (e == ESP_OK) {
+            e = nvs_set_str(h, key, s_known[i].pw);
+        }
     }
-    nvs_commit(h);
+    if (e == ESP_OK) {
+        e = nvs_commit(h);
+    }
     nvs_close(h);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "known networks not persisted: %s", esp_err_to_name(e));
+    }
 }
 
 int net_known_count(void)
@@ -229,12 +240,16 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         if (esp_wifi_scan_get_ap_records(&got, results) != ESP_OK) {
             return;
         }
-        s_scan_n = got;
+        /* Fill entries first, publish the count last: readers copy under
+         * s_scan_lock, so they never see a count ahead of its entries. */
+        xSemaphoreTake(s_scan_lock, portMAX_DELAY);
         for (int i = 0; i < got; i++) {
             snprintf(s_scan[i].ssid, sizeof(s_scan[i].ssid), "%s", (const char *)results[i].ssid);
             s_scan[i].rssi = results[i].rssi;
             s_scan[i].known = known_find(s_scan[i].ssid) >= 0;
         }
+        s_scan_n = got;
+        xSemaphoreGive(s_scan_lock);
         ESP_LOGI(TAG, "scan: %d networks", s_scan_n);
     }
 }
@@ -245,8 +260,13 @@ static void on_retry_timer(void *arg)
     if (s_associated) {
         return; /* already reconnected (net_connect raced this retry) */
     }
-    wifi_apply_config();
-    esp_wifi_connect();
+    esp_err_t e = wifi_apply_config();
+    if (e == ESP_OK) {
+        e = esp_wifi_connect();
+    }
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "retry connect failed: %s", esp_err_to_name(e));
+    }
 }
 
 esp_err_t net_init(void)
@@ -268,6 +288,7 @@ esp_err_t net_init(void)
         return ESP_FAIL;
     }
     s_wifi_eg = xEventGroupCreate();
+    s_scan_lock = xSemaphoreCreateMutex();
     wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_RETURN_ON_ERROR(esp_wifi_init(&wcfg), TAG, "wifi init");
 
@@ -306,10 +327,6 @@ esp_err_t net_init(void)
     }
 #endif
 
-#if defined(CONFIG_CYBERDECK_TAILSCALE)
-    /* Tailscale via MicroLink — started from ml.c on the first GOT_IP. */
-#endif
-
     ESP_LOGI(TAG, "known networks: %d", s_known_n);
     return ESP_OK;
 }
@@ -330,11 +347,17 @@ void net_scan_start(void)
 
 int net_scan_results(const char **ssids, int *rssis, bool *known, int max)
 {
+    if (s_scan_lock) {
+        xSemaphoreTake(s_scan_lock, portMAX_DELAY);
+    }
     int n = s_scan_n < max ? s_scan_n : max;
     for (int i = 0; i < n; i++) {
         ssids[i] = s_scan[i].ssid;
         rssis[i] = s_scan[i].rssi;
         known[i] = s_scan[i].known;
+    }
+    if (s_scan_lock) {
+        xSemaphoreGive(s_scan_lock);
     }
     return n;
 }

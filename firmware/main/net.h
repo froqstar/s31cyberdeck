@@ -7,6 +7,7 @@ esp_err_t net_init(void);
 
 /* Async scan; results cached for the WiFi picker. */
 void net_scan_start(void);
+#define NET_SCAN_MAX 24 /* cache capacity; the UI sizes its list to this */
 /* Fill up to `max` entries of the cached scan (ssid/rssi/known flags).
  * Returns the number written. Pointers in `ssids` stay valid until the
  * next scan completes. */

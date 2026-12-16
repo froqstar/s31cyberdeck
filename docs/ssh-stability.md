@@ -64,7 +64,7 @@ stale content would linger (`bcc556b`).
 ## 4. CPU load indicator: FreeRTOS run-time stats pitfalls (commits `9737fbe`,
 `5319e4c`, `c41f96a`, `92cb3af`)
 
-Top-bar `c0/c1% Pp%` (per-core busy + PSRAM usage, 1 s cadence). Three
+Top-bar `CPU a/b% RAM p%` (per-core busy + PSRAM usage, 1 s cadence). Three
 traps found while building it:
 
 - **Counters are cumulative, never reset.** IDF's `vTaskGetRunTimeStats`

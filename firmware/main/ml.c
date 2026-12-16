@@ -107,6 +107,9 @@ static void on_state(microlink_t *ml, microlink_state_t state, void *ud)
         microlink_get_auth_url(ml, s_pair_url, sizeof(s_pair_url)) == ESP_OK) {
         s_pair_pending = true;
     }
+    bool pending = s_pair_pending;
+    char url[sizeof(s_pair_url)];
+    memcpy(url, s_pair_url, sizeof(url));
     xSemaphoreGive(s_pair_lock);
 
     if (state == ML_STATE_CONNECTED) {
@@ -117,8 +120,8 @@ static void on_state(microlink_t *ml, microlink_state_t state, void *ud)
     } else if (state == ML_STATE_AUTH_FAILED) {
         ESP_LOGW(TAG, "auth rejected (expired/revoked key or pending "
                       "approval) — set an auth key or use interactive login");
-    } else if (s_pair_pending) {
-        ESP_LOGW(TAG, "pairing: open %s", s_pair_url);
+    } else if (pending) {
+        ESP_LOGW(TAG, "pairing: open %s", url);
     }
 }
 
@@ -153,6 +156,11 @@ void ml_init(void)
     s_inited = true;
 
     s_pair_lock = xSemaphoreCreateMutex();
+    if (!s_pair_lock) {
+        ESP_LOGE(TAG, "pair lock create failed — tailnet disabled");
+        s_inited = false;
+        return;
+    }
 
     const char *dev = prov_device_name();
     microlink_config_t cfg = {
@@ -171,8 +179,13 @@ void ml_init(void)
     microlink_set_state_callback(s_ml, on_state, NULL);
     microlink_set_peer_callback(s_ml, on_peer, NULL);
 
-    ESP_ERROR_CHECK(esp_event_handler_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, on_got_ip, NULL));
+    /* Not ESP_ERROR_CHECK: a glue-layer failure must not abort the whole app
+     * (WiFi/UI still work; the deck just won't auto-start MicroLink). */
+    esp_err_t reg = esp_event_handler_register(
+        IP_EVENT, IP_EVENT_STA_GOT_IP, on_got_ip, NULL);
+    if (reg != ESP_OK) {
+        ESP_LOGE(TAG, "GOT_IP handler register failed: %s", esp_err_to_name(reg));
+    }
 
     /* WiFi may already be up (wizard page 3 with a known network): the
      * GOT_IP event fired before we registered — start directly. */

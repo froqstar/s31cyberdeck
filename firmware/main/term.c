@@ -133,6 +133,9 @@ static void mark_dirty(term_t *t, int y0, int y1)
 
 static void clear_screen(term_t *t)
 {
+    if (!t->cells) {
+        return; /* grid alloc failed: nothing to clear */
+    }
     cell_t b = cell_blank(t);
     for (int i = 0; i < t->cols * t->rows; i++) {
         t->cells[i] = b;
@@ -498,6 +501,9 @@ static void esc_dispatch(term_t *t, char c)
 
 void term_feed(term_t *t, const uint8_t *data, int len)
 {
+    if (!t || !t->cells) {
+        return; /* grid alloc failed: drop output rather than NULL-deref */
+    }
     perf_feed_count(len);
     /* Parser state persists across calls: SSH delivers data in chunks, so an
      * escape sequence can be split mid-way. Load persisted state, parse, save
@@ -996,36 +1002,37 @@ static void proc_glyph(glyph_paint_t *p, int left, int top, uint16_t ch)
 
 /* Codepoint table for the pre-rendered glyph masks, in index order. Ranges:
  * box 0x2500-0x257f (128), blocks 0x2580-0x259f (32), braille 0x2800-0x28ff
- * (256), then the singles is_procedural_glyph accepts. */
-#define PROC_N (128 + 32 + 256 + 13)
+ * (256), then PROC_SINGLE_N singles is_procedural_glyph accepts. */
+static const uint16_t PROC_SINGLES[] = {
+    0x25a0, 0x25b2, 0x25bc, 0x00b0, 0x2190, 0x2191, 0x2192, 0x2193,
+    0x00b9, 0x00b2, 0x00b3, 0x2074, 0x21b5,
+};
+#define PROC_SINGLE_N ((int)(sizeof(PROC_SINGLES) / sizeof(PROC_SINGLES[0])))
+#define PROC_BASE_BOX 0
+#define PROC_BASE_BLK 128
+#define PROC_BASE_BRA 160
+#define PROC_BASE_SGL (PROC_BASE_BRA + 256)
+#define PROC_N (PROC_BASE_SGL + PROC_SINGLE_N)
 
 static uint16_t proc_cp(int i)
 {
-    if (i < 128) return 0x2500 + i;
-    i -= 128;
+    if (i < PROC_BASE_BLK) return 0x2500 + i;
+    i -= PROC_BASE_BLK;
     if (i < 32) return 0x2580 + i;
     i -= 32;
     if (i < 256) return 0x2800 + i;
     i -= 256;
-    static const uint16_t singles[13] = {
-        0x25a0, 0x25b2, 0x25bc, 0x00b0, 0x2190, 0x2191, 0x2192, 0x2193,
-        0x00b9, 0x00b2, 0x00b3, 0x2074, 0x21b5,
-    };
-    return i < 13 ? singles[i] : 0;
+    return i < PROC_SINGLE_N ? PROC_SINGLES[i] : 0;
 }
 
 /* Index into the glyph table for a procedural codepoint, or -1. */
 static int proc_index(uint16_t ch)
 {
     if (ch >= 0x2500 && ch <= 0x257f) return ch - 0x2500;
-    if (ch >= 0x2580 && ch <= 0x259f) return 128 + ch - 0x2580;
-    if (ch >= 0x2800 && ch <= 0x28ff) return 160 + ch - 0x2800;
-    static const uint16_t singles[13] = {
-        0x25a0, 0x25b2, 0x25bc, 0x00b0, 0x2190, 0x2191, 0x2192, 0x2193,
-        0x00b9, 0x00b2, 0x00b3, 0x2074, 0x21b5,
-    };
-    for (int i = 0; i < 13; i++) {
-        if (singles[i] == ch) return 416 + i;
+    if (ch >= 0x2580 && ch <= 0x259f) return PROC_BASE_BLK + ch - 0x2580;
+    if (ch >= 0x2800 && ch <= 0x28ff) return PROC_BASE_BRA + ch - 0x2800;
+    for (int i = 0; i < PROC_SINGLE_N; i++) {
+        if (PROC_SINGLES[i] == ch) return PROC_BASE_SGL + i;
     }
     return -1;
 }
@@ -1270,6 +1277,10 @@ static void alloc_cells(term_t *t)
     t->cells = heap_caps_malloc_prefer(n, 2, MALLOC_CAP_INTERNAL,
                                        MALLOC_CAP_SPIRAM);
     t->cells_alt = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+    if (!t->cells) {
+        ESP_LOGE("term", "cell grid alloc failed (%u B) — terminal disabled",
+                 (unsigned)n);
+    }
 #if CONFIG_CYBERDECK_PERF
     ESP_LOGI("term", "cells %p %s %u B (int_free=%u int_largest=%u) | "
                      "alt %p %s %u B",
@@ -1424,7 +1435,8 @@ lv_obj_t *term_obj(const term_t *t)
     return t ? t->obj : NULL;
 }
 
-/* No scrollback (buffers removed for drawing headroom): scrolling is a no-op. */
+/* Scrollback: future feature (removed buffers freed drawing headroom). The
+ * key wiring (Shift+↑/↓/PgUp/PgDn) stays; re-enabling = implement here. */
 void term_scroll(term_t *t, int delta_lines)
 {
     (void)t;

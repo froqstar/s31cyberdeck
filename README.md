@@ -17,10 +17,10 @@ ESP32-S31 (Guition **JC1060F570C**, 7") **thin-client cyberdeck**: display + DIY
 
 ## Status
 
-- ✅ Firmware builds green for `esp32s31` / IDF 6.1.1 (`cyberdeck.bin` ~2.2 MB, 74% of the 8 MB app partition free).
+- ✅ Firmware builds green for `esp32s31` / IDF 6.1.1 (`cyberdeck.bin` ~2.5 MB, 70% of the 8 MB app partition free).
 - ✅ Native Linux sim of the same firmware: headless UI sim renders every screen; the SSH path self-tests end-to-end against a local sshd using the exact in-memory pubkey-auth sequence — **PASS**.
 - ✅ First hardware run 2026-12-14: board attached, firmware boots clean, first-boot wizard renders on the 7" panel (two boot bugs fixed on-target: missing event-loop creation + `sys_evt` stack overflow; see [firmware/README.md](firmware/README.md)).
-- ⚠ On-target runtime: WiFi + DHCP + **tailnet + SSH verified 2026-12-15** (deck joined: 100.105.115.66, 11 peers, WG up; SSH to froqstation connected + pubkey auth; microlink#48 workaround `CONFIG_LWIP_PPP_SUPPORT=y`). NVS key round-trip across reboot still unverified.
+- ⚠ On-target runtime: WiFi + DHCP + **tailnet + SSH verified 2026-12-15** (deck joined: 100.105.115.66, 11 peers, WG up; SSH to froqstation connected + pubkey auth; microlink#48 workaround `CONFIG_LWIP_PPP_SUPPORT=y`). NVS key round-trip across reboot: **verified 2026-12-16** (`sshkey: loaded device key from NVS` on every boot).
 - ✅ USB HID keyboard support (boot protocol, HS OTG port) — verified on-target 2026-12-15 (Apple 05AC:024F: boot keyboard iface subclass 01/proto 01 opened, second iface proto 02 skipped).
 
 ## Hardware
@@ -35,15 +35,16 @@ ESP32-S31 (Guition **JC1060F570C**, 7") **thin-client cyberdeck**: display + DIY
 ## Build
 
 ```sh
-# firmware (needs ESP-IDF v6.1.1 with the esp32s31 target)
+# firmware (needs ESP-IDF v6.1.1 with the esp32s31 target; --preview is
+# required for every idf.py command — the target is a preview)
 cd firmware
-idf.py set-target esp32s31
-idf.py build          # credentials / WiFi / tailnet via menuconfig
+idf.py --preview set-target esp32s31
+idf.py --preview build        # credentials / WiFi / tailnet via menuconfig
 
-# native sim of the same firmware (needs libssh + an LVGL checkout)
-cd sim_native && mkdir build && cd build
-cmake .. && make
-./cyberdeck_sim --selftest
+# native sim of the same firmware (uses the firmware's managed_components
+# for LVGL + libssh; libssh must be prebuilt — see sim_native/CMakeLists.txt)
+cd sim_native && cmake -B build && cmake --build build -j
+./build/cyberdeck_sim --selftest   # needs SDL2; headless UI sim needs none
 ```
 
 Details: [firmware/README.md](firmware/README.md).
@@ -53,7 +54,7 @@ Details: [firmware/README.md](firmware/README.md).
 ```
 firmware/      ESP-IDF app — ui.c (terminal + overlays), sshmgr.c (SSH/tmux),
                sshkey.c (on-device identity), ml.c (tailnet + peer discovery),
-               prov.c (first-boot wizard), net.c, keyscan.c
+               prov.c (first-boot wizard), net.c, kbd.c + usbkbd.c (keyboard)
 vendor/        board schematic + spec PDFs
 patches/       esp_wireguard IDF6 port patch (historical — VPN is MicroLink now)
 sim/           legacy LVGL UI sim (superseded by sim_native/)

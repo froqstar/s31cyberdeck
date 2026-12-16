@@ -82,8 +82,12 @@ static void usbkbd_dev_cb(hid_host_device_handle_t handle,
         ESP_LOGE(TAG, "open failed (iface %d)", p.iface_num);
         return;
     }
-    hid_class_request_set_protocol(handle, HID_REPORT_PROTOCOL_BOOT);
-    hid_class_request_set_idle(handle, 0, 0);
+    esp_err_t e = hid_class_request_set_protocol(handle, HID_REPORT_PROTOCOL_BOOT);
+    esp_err_t e2 = hid_class_request_set_idle(handle, 0, 0);
+    if (e != ESP_OK || e2 != ESP_OK) {
+        ESP_LOGW(TAG, "boot-protocol/idle request failed: %s / %s",
+                 esp_err_to_name(e), esp_err_to_name(e2));
+    }
     if (hid_host_device_start(handle) != ESP_OK) {
         ESP_LOGE(TAG, "start failed (iface %d)", p.iface_num);
         hid_host_device_close(handle);
@@ -127,5 +131,7 @@ static void usbkbd_task(void *arg)
 
 void usbkbd_start(void)
 {
-    xTaskCreate(usbkbd_task, "usbkbd", USBKBD_TASK_STACK, NULL, 2, NULL);
+    if (xTaskCreate(usbkbd_task, "usbkbd", USBKBD_TASK_STACK, NULL, 2, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "usbkbd task create failed — USB keyboard disabled");
+    }
 }

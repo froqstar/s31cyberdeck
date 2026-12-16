@@ -102,7 +102,9 @@ void perf_init(void)
 #if CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS
     esp_lv_adapter_fps_stats_enable(NULL, true);
 #endif
-    xTaskCreate(stats_task, "perf", 4096, NULL, 3, NULL);
+    if (xTaskCreate(stats_task, "perf", 4096, NULL, 3, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "perf task create failed");
+    }
 }
 
 #else /* !CONFIG_CYBERDECK_PERF */

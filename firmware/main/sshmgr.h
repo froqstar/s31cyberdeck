@@ -50,6 +50,11 @@ typedef struct {
 int sshm_host_count(void);
 const ssh_host_t *sshm_host_get(int idx);
 
+/* Thread-safe snapshot copy of one host (false if idx invalid). Use when the
+ * entry may be replaced concurrently (sshm_set_hosts runs from the microlink
+ * task); sshm_host_get returns a live pointer — fine for read-only display. */
+bool sshm_host_copy(int idx, ssh_host_t *out);
+
 /* Replace the host list (called from ml.c as tailnet peers change).
  * n is clamped to SSHM_MAX_HOSTS; entries are copied. */
 void sshm_set_hosts(const ssh_host_t *hosts, int n);

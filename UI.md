@@ -66,7 +66,7 @@ Single view (1024×600)              Split view (2× 512×600)
 
 ### 3.5 Keyboard
 - Physical UART keyboard → LVGL `lv_group` focus routing for interactive elements (dropdown rows, tabs, buttons, the tmux-name prompt, the WiFi password field). UART wire format = 8-byte USB HID boot report (README → Keyboard); deck decodes reports to key events. No credential input — hosts are discovered from the tailnet peer table at runtime and the deck signs in with its own on-device SSH key (§3.8); the only text prompts are the new-tmux-session name and the WiFi password.
-- Future: shortcuts for tab close/switch/split toggle; **delete tmux session** from the tmux session picker (`tmux kill-session`); **non-tmux (plain) SSH sessions** alongside tmux views. (Brightness control shipped: top-bar −/+ buttons, LEDC duty; ESP32 CPU load already in the top bar.)
+- **Future: shortcuts for tab close/switch/split toggle; delete tmux session** from the tmux session picker (`tmux kill-session`); **non-tmux (plain) SSH sessions** alongside tmux views; **terminal scrollback** (key wiring Shift+↑/↓/PgUp/PgDn exists; `term_scroll` is a no-op until implemented). (Brightness control shipped: top-bar −/+ buttons, LEDC duty, NVS-persisted; CPU/RAM load in the top bar.)
 
 ### 3.6 WiFi picker (click on the WiFi symbol)
 - Dialog lists the scanned networks. Known networks show a **minus** button at the right → forget (drops the network from the known list; dialog reopens with the updated list).
@@ -95,7 +95,7 @@ Single view (1024×600)              Split view (2× 512×600)
 | WiFi picker | `lv_obj` panel + flat rows | Rows: SSID `lv_label` (click = connect if known, else password dialog) + MDI `minus` icon button at the right for known networks (forget). |
 | WiFi password | `lv_window` + `lv_textarea` (password mode) + Connect/Cancel | For unknown networks; Connect stores as known + connects; Cancel closes. Button row pinned to the bottom via a flex spacer. |
 | Battery voltage | `lv_label` | Plain voltage text at the right edge, no icon (e.g. `3.9V`; 1S pack, 3.0–4.2 V). |
-| Terminal | `lv_canvas` + custom VT100 parser | LVGL has **no** terminal widget. Canvas in PSRAM; port Lee-Stone/esp32s3-lvgl-terminal or write a subset parser (SGR colors, cursor, ?1049 alt-screen, resize). Scrollback: manual scroll offset over an offscreen buffer (canvas has no built-in scroll) — scroll keys/wheel. |
+| Terminal | `lv_canvas` + custom VT100 parser | LVGL has **no** terminal widget. Canvas in PSRAM; port Lee-Stone/esp32s3-lvgl-terminal or write a subset parser (SGR colors, cursor, ?1049 alt-screen, resize). Scrollback: **future feature, currently disabled** — `term_scroll` is a no-op; the Shift+↑/↓/PgUp/PgDn key wiring stays. |
 | Tab bar | `lv_obj` + `LV_FLEX_FLOW_ROW` | One `lv_button` per tab; label `host:session`, truncated when space is tight; active tab = `LV_STATE_CHECKED` styled differently. When full → plus button hidden (§2). |
 | Tab click (switch/close) | `lv_button` `LV_EVENT_CLICKED` | Active → close tab (+ refcount logic); inactive → activate. |
 | Plus button | `lv_button` + icon | MDI `plus` glyph (§2), white, transparent background, vertically centered in the bar. Rightmost; hidden when bar is full. |

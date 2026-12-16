@@ -24,8 +24,9 @@ only when switching chips (delete `build/` + `components/gen_bmgr_codes/` first)
 **Status: full build green** (2026-12-10): all modules compile, `cyberdeck.bin`
 ≈1.9 MB. Since the first green build: SSH auto-reconnect with backoff (tabs
 survive a dropped session), command/event queues moved to PSRAM, `tmux ls`
-made non-blocking (incremental read, never stalls the host task), and terminal
-scrollback (PSRAM line ring, Shift+↑/↓/PgUp/PgDn). 2026-12-10 (later): plain
+made non-blocking (incremental read, never stalls the host task). Terminal
+scrollback was removed for drawing headroom and is a **future feature**
+(`term_scroll` is a no-op; the Shift+↑/↓/PgUp/PgDn wiring stays). 2026-12-10 (later): plain
 WireGuard stub replaced by **MicroLink/Tailscale** (`ml.c`, component
 `camm2325/microlink` 2.3.0) + on-screen **tailnet pairing QR** (LVGL
 `lv_qrcode`) — build green, `cyberdeck.bin` 2,218,544 B, microlink +
@@ -54,8 +55,9 @@ rendering. **Touch wired 2026-12-14**: BMGR `lcd_touch` (GT911, I2C 0xba,
 polling — no INT GPIO) → `esp_lv_adapter_register_touch`; buttons/tabs/dropdown
 rows use `LV_EVENT_CLICKED`, textareas focus on click — verified working on
 hardware. Non-fatal: LVGL full-screen buffer alloc failed under the default
-TRIPLE_PARTIAL (1.2 MB internal-RAM partial buffer) → now DOUBLE_FULL (panel
-FBs as draw buffers), no fallback; keyboard RX GPIO still unresolved.
+TRIPLE_PARTIAL (1.2 MB internal-RAM partial buffer) → now DOUBLE_DIRECT (dirty
+regions rendered in place into the panel FBs, PSRAM), no fallback; keyboard RX
+GPIO still unresolved.
 USB-only power drops off the bus intermittently — battery/powered hub advised.
 2026-12-15: **USB HID keyboard** (`usbkbd.c`, registry `espressif/usb_host_hid`
 1.2.1 on the vendored `espressif/usb` 1.6.1 host stack) — boot-protocol reports
@@ -131,7 +133,7 @@ UI (WiFi picker: connect/forget).
 |---|---|
 | `display.c` | BMGR `display_lcd` (generic RGB 1024x600) + `esp_lvgl_adapter` + backlight (LEDC ch1, GPIO52) with brightness API (`display_set_brightness_pct`/`display_step_brightness`, 10–100 % in 10 % steps, top-bar −/+ buttons) |
 | `ui.c` | Port of `sim/main.c`: top bar, panes, tab bars, dropdowns, WiFi picker, split toggle |
-| `term.c` | VT100-subset terminal: cell grid + `lv_draw_label` renderer (SGR 16/256/24-bit, cursor, ?1049 alt screen, scroll region, pseudo-bold) + PSRAM scrollback ring |
+| `term.c` | VT100-subset terminal: cell grid + `lv_draw_label` renderer (SGR 16/256/24-bit, cursor, ?1049 alt screen, scroll region, pseudo-bold) + pre-rendered procedural glyph masks (scrollback: future, `term_scroll` no-op) |
 | `sshmgr.c` | Runtime host list (fed from tailnet peers via `sshm_set_hosts`, cap `SSHM_MAX_HOSTS`), one libssh session per host, one channel per tmux view (`tmux new -A -s NAME`); in-memory pubkey auth (`ssh_userauth_publickey`), one retry on cold connect; per-host command queue + shared event queue (PSRAM-backed); auto-reconnect with backoff; non-blocking `tmux ls`; keepalive |
 | `sshkey.c` | On-device SSH identity: ed25519 keypair generated on first use, private key persisted base64 in NVS (never leaves the deck); exports the `authorized_keys` line for the pubkey QR panel; `sshm_init` loads it |
 | `kbd.c` | UART keyboard: 8-byte HID boot reports → diff → press events → LVGL keys (overlay mode) or terminal bytes (terminal mode) |
@@ -164,16 +166,14 @@ After regenerating a font, keep `.bitmap_format = 1` and compression enabled.
 - Keyboard UART RX GPIO unresolved (schematic: `TX1_1` nets exist, no identified
   header) — set `CYBERDECK_KBD_UART_RX_GPIO` once known; firmware no-ops without it.
 - `BAT_ADC` GPIO + divider unknown — voltage label disabled until configured.
-- Runtime verification (WiFi on the on-chip radio, SSH session, tailnet
-  session via MicroLink) is hardware-blocked; all spikes so far are
-  build-level (see `../README.md`). On-target specifics still open: NVS key
-  round-trip across reboot, in-memory pubkey-auth sequence against a real
-  server, tailnet peer discovery + first-connect latency over the WG tunnel
-  (retry added, unverified).
+- Runtime verified on-target 2026-12-15/16 (WiFi, tailnet join, SSH pubkey
+  auth, USB keyboard — see `../README.md` Status). Still open: NVS key
+  round-trip across reboot, terminal scrollback (future feature —
+  `term_scroll` no-op), keyboard UART RX GPIO.
 - Host-key checking is off **by design** — tailnet membership is the safety
   net; no known_hosts store (explicitly not wanted).
 - ~~**Initial provisioning flow**~~ — **done 2026-12-10**: 3-page first-boot
   wizard (identity → WiFi → tailnet QR) shown while device name / password /
   pairing are missing from NVS (`main/prov.c`); Done closes only once the
-  tailnet is joined; `sshm_init`/`ml_init` deferred until then. Build-level +
-  headless sim (`sim_native`) verified; hardware-blocked.
+  tailnet is joined; `sshm_init`/`ml_init` deferred until then. Verified
+  headless (`sim_native`) + on-target.

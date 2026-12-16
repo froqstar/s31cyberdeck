@@ -89,17 +89,124 @@ static uint8_t s_prev[8];
 static bool s_have_prev;
 static SemaphoreHandle_t s_dec_mutex;
 
-static void handle_report(const uint8_t r[8], const uint8_t prev[8]);
+/* Decoded actions of one report, dispatched AFTER s_dec_mutex is released —
+ * the callbacks (LVGL key queue, term/scroll cbs taking the display lock)
+ * must not block the producer task (USB HID driver / UART). */
+typedef struct {
+    enum { ACT_KEY, ACT_TERM, ACT_SCROLL } kind;
+    uint32_t key;          /* ACT_KEY */
+    int dir, page;         /* ACT_SCROLL */
+    uint8_t bytes[4];      /* ACT_TERM */
+    int nbytes;
+} kbd_act_t;
+#define ACT_MAX 8
+
+static uint32_t decode_overlay(uint8_t usage, uint8_t mods);
+static int decode_terminal(uint8_t usage, uint8_t mods, uint8_t *out, int outmax);
+
+static void collect_report(kbd_act_t *acts, int *n_act, const uint8_t r[8],
+                           const uint8_t prev[8])
+{
+    uint8_t mods = r[0];
+    for (int i = 2; i < 8; i++) {
+        uint8_t u = r[i];
+        if (u == 0) {
+            continue; /* unused slot */
+        }
+        /* Set membership, not slot position: some keyboards reorder the 6KRO
+         * slots between reports (typematic / modifier changes) — a positional
+         * diff would re-emit reordered keys as new presses. */
+        bool held = false;
+        for (int j = 2; j < 8; j++) {
+            if (prev[j] == u) {
+                held = true;
+                break;
+            }
+        }
+        if (held) {
+            continue;
+        }
+        if (*n_act >= ACT_MAX) {
+            ESP_LOGW(TAG, "report action overflow — dropped");
+            continue;
+        }
+        kbd_act_t *a = &acts[*n_act];
+        if (s_overlay) {
+            uint32_t code = decode_overlay(u, mods);
+            if (!code) {
+                continue;
+            }
+            a->kind = ACT_KEY;
+            a->key = code;
+        } else {
+            /* Shift+arrows/PgUp/PgDn scroll the terminal (currently a no-op —
+             * scrollback is a future feature) instead of the cursor sequence. */
+            int dir = 0, page = 0;
+            if ((mods & MOD_SHIFT) && s_scroll_cb) {
+                switch (u) {
+                case U_UP:   dir = -1; break;
+                case U_DOWN: dir = +1; break;
+                case U_PGUP: dir = -1; page = 1; break;
+                case U_PGDN: dir = +1; page = 1; break;
+                default: break;
+                }
+            }
+            if (dir != 0) {
+                a->kind = ACT_SCROLL;
+                a->dir = dir;
+                a->page = page;
+            } else if (s_term_cb) {
+                a->nbytes = decode_terminal(u, mods, a->bytes, sizeof(a->bytes));
+                if (a->nbytes <= 0) {
+                    continue;
+                }
+                a->kind = ACT_TERM;
+            } else {
+                continue;
+            }
+        }
+        (*n_act)++;
+    }
+}
+
+static void dispatch_acts(const kbd_act_t *acts, int n_act)
+{
+    for (int i = 0; i < n_act; i++) {
+        const kbd_act_t *a = &acts[i];
+        switch (a->kind) {
+        case ACT_KEY:
+            if (s_key_q) {
+                xQueueSend(s_key_q, &a->key, 0);
+            }
+            break;
+        case ACT_SCROLL:
+            if (s_scroll_cb) {
+                s_scroll_cb(a->dir, a->page);
+            }
+            break;
+        case ACT_TERM:
+            if (s_term_cb) {
+                s_term_cb(a->bytes, a->nbytes);
+            }
+            break;
+        }
+    }
+}
 
 void kbd_feed_report(const uint8_t r[8])
 {
+    /* Diff + decode under the mutex (shared prev state); dispatch (callbacks
+     * that may block on the display lock) after releasing it. */
+    kbd_act_t acts[ACT_MAX];
+    int n_act = 0;
     xSemaphoreTake(s_dec_mutex, portMAX_DELAY);
     if (s_have_prev) {
-        handle_report(r, s_prev);
+        collect_report(acts, &n_act, r, s_prev);
     }
     memcpy(s_prev, r, 8);
     s_have_prev = true;
     xSemaphoreGive(s_dec_mutex);
+    dispatch_acts(acts, n_act);
 }
 
 QueueHandle_t kbd_key_queue(void)
@@ -198,58 +305,6 @@ static uint32_t decode_overlay(uint8_t usage, uint8_t mods)
     }
 }
 
-static void handle_report(const uint8_t r[8], const uint8_t prev[8])
-{
-    uint8_t mods = r[0];
-    for (int i = 2; i < 8; i++) {
-        uint8_t u = r[i];
-        if (u == 0) {
-            continue; /* unused slot */
-        }
-        /* Set membership, not slot position: some keyboards reorder the 6KRO
-         * slots between reports (typematic / modifier changes) — a positional
-         * diff would re-emit reordered keys as new presses. */
-        bool held = false;
-        for (int j = 2; j < 8; j++) {
-            if (prev[j] == u) {
-                held = true;
-                break;
-            }
-        }
-        if (held) {
-            continue;
-        }
-        if (s_overlay) {
-            uint32_t code = decode_overlay(u, mods);
-            if (code && s_key_q) {
-                xQueueSend(s_key_q, &code, 0);
-            }
-        } else {
-            /* Shift+arrows/PgUp/PgDn scroll the terminal scrollback instead of
-             * emitting the normal cursor/page sequence. */
-            int dir = 0, page = 0;
-            if ((mods & MOD_SHIFT) && s_scroll_cb) {
-                switch (u) {
-                case U_UP:   dir = -1; break;
-                case U_DOWN: dir = +1; break;
-                case U_PGUP: dir = -1; page = 1; break;
-                case U_PGDN: dir = +1; page = 1; break;
-                default: break;
-                }
-            }
-            if (dir != 0) {
-                s_scroll_cb(dir, page);
-            } else if (s_term_cb) {
-                uint8_t buf[4];
-                int n = decode_terminal(u, mods, buf, sizeof(buf));
-                if (n > 0) {
-                    s_term_cb(buf, n);
-                }
-            }
-        }
-    }
-}
-
 static void kbd_task(void *arg)
 {
     uint8_t stream[256];
@@ -277,9 +332,7 @@ static void kbd_task(void *arg)
                     stream_len--;
                 }
             }
-            if (stream_len > 200) { /* runaway: drop */
-                stream_len = 0;
-            }
+            /* stream_len < 8 after the resync loop — no runaway guard needed */
         }
     }
 }
@@ -308,7 +361,9 @@ void kbd_start(void)
         ESP_LOGE(TAG, "UART %d init failed (RX GPIO %d)", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
     } else {
         ESP_LOGI(TAG, "keyboard UART %d @115200, RX GPIO %d", port, CONFIG_CYBERDECK_KBD_UART_RX_GPIO);
-        xTaskCreate(kbd_task, "kbd", 8192, NULL, 4, NULL);
+        if (xTaskCreate(kbd_task, "kbd", 8192, NULL, 4, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "kbd task create failed");
+        }
     }
 #endif
 #endif

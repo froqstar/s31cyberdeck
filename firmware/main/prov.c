@@ -77,9 +77,14 @@ void prov_set_device_name(const char *name)
     copy(s_name, sizeof(s_name), name ? name : "");
     nvs_handle_t h;
     if (nvs_open(PROV_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, "name", s_name);
-        nvs_commit(h);
+        esp_err_t e = nvs_set_str(h, "name", s_name);
+        if (e == ESP_OK) {
+            e = nvs_commit(h);
+        }
         nvs_close(h);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "name not persisted: %s", esp_err_to_name(e));
+        }
     }
 }
 
@@ -88,9 +93,14 @@ void prov_set_password(const char *pw)
     copy(s_pw, sizeof(s_pw), pw ? pw : "");
     nvs_handle_t h;
     if (nvs_open(PROV_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, "pw", s_pw);
-        nvs_commit(h);
+        esp_err_t e = nvs_set_str(h, "pw", s_pw);
+        if (e == ESP_OK) {
+            e = nvs_commit(h);
+        }
         nvs_close(h);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "password not persisted: %s", esp_err_to_name(e));
+        }
     }
 }
 
@@ -99,8 +109,13 @@ void prov_set_paired(void)
     s_paired = true;
     nvs_handle_t h;
     if (nvs_open(PROV_NS, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "paired", 1);
-        nvs_commit(h);
+        esp_err_t e = nvs_set_u8(h, "paired", 1);
+        if (e == ESP_OK) {
+            e = nvs_commit(h);
+        }
         nvs_close(h);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "paired flag not persisted: %s", esp_err_to_name(e));
+        }
     }
 }
