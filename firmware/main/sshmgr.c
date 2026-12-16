@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -196,6 +197,21 @@ static int host_connect(host_t *h)
 
     h->connected = true;
     h->last_activity = esp_timer_get_time();
+    /* Kernel TCP keepalive on the SSH socket: a silently dead path (wg/peer
+     * black-hole) otherwise blocks reads for ~15 min of TCP retransmits —
+     * the deck looked frozen with no data and no error. Probes every 5 s
+     * after 10 s idle, 3 misses -> socket error -> read/keepalive fails ->
+     * session-lost reconnect. Idle shells are unaffected (probes acked). */
+    {
+        int fd = ssh_get_fd(h->ses);
+        if (fd >= 0) {
+            int on = 1, idle = 10, intvl = 5, cnt = 3;
+            setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+        }
+    }
     ESP_LOGI(TAG, "h%d connected to %s", h->host, hc->addr);
     return 0;
 }
@@ -786,8 +802,16 @@ static void host_task(void *arg)
             last_ka = now;
             int rc = ssh_global_request(h->ses, "keepalive@openssh.com", NULL, 1);
             if (rc != SSH_OK) {
-                ESP_LOGD(TAG, "h%d keepalive rc %d", h->host, rc);
+                /* Path dead (kernel keepalive already errored the socket, or
+                 * the write failed): drop to the session-lost reconnect below.
+                 * A debug log here left the deck frozen for minutes. */
+                ESP_LOGW(TAG, "h%d keepalive failed (%d): %s", h->host, rc,
+                         ssh_get_error(h->ses));
+                ssh_disconnect(h->ses);
             }
+        }
+        if (!ssh_is_connected(h->ses)) {
+            continue; /* falls into the session-lost block above on next pass */
         }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
