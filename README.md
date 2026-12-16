@@ -66,6 +66,8 @@ UI.md          full UI specification
 
 - [docs/design.md](docs/design.md) — board details, architecture decision (bare-metal vs trimmed Linux), keyboard design, USB serial bridge decision
 - [docs/spike-log.md](docs/spike-log.md) — build/runtime spike history with measurements
+- [docs/perf-memory.md](docs/perf-memory.md) — render-path perf & memory-placement experiments, measured
+- [docs/ssh-stability.md](docs/ssh-stability.md) — SSH drop/crash fixes (keepalive, teardown, backpressure) + FreeRTOS run-time stats pitfalls
 - [UI.md](UI.md) — screen-by-screen UI specification
 
 ## License
