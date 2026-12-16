@@ -3,3 +3,6 @@
 # so instrumentation overhead is equal.
 CONFIG_CYBERDECK_PERF=y
 CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS=y
+# Crash forensics: backtrace to UART on panic (crash observed 2026-12-16,
+# nothing captured — internal RAM min runs ~1-2 KB under 2x btop stress).
+CONFIG_ESP_COREDUMP_ENABLE_TO_UART=y

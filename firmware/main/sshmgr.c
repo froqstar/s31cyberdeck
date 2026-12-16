@@ -68,12 +68,23 @@ typedef struct {
                       * not wedge the dropdown forever — no EOF arrives) */
     char *list_acc;
     int list_acc_len;
-    /* held terminal data when the event queue was full (backpressure):
-     * flushed before the next channel read, never dropped */
-    uint8_t *pending;
-    int pending_len;
-    int pending_tab;
+    /* Held terminal data when the event queue was full (backpressure):
+     * a ring of whole chunk records (tab + data), flushed before the next
+     * channel read. The SSH side never blocks and (almost) never drops —
+     * the UI coalesces per render cycle and catches up. */
+    uint8_t *pend; /* PEND_CAP * sizeof(pend_rec_t), PSRAM */
+    int pend_head;
+    int pend_count;
 } host_t;
+
+/* One held chunk: tab attribution survives queue-full (the old single-slot
+ * pending lost it when two tabs backed up at once). */
+typedef struct {
+    int tab;
+    int len;
+    uint8_t data[SSHM_DATA_MAX];
+} pend_rec_t;
+#define PEND_CAP 16 /* ~65 KB PSRAM per host */
 
 static host_t s_hosts[MAX_HOSTS];
 static QueueHandle_t s_evq;
@@ -650,95 +661,9 @@ static void host_task(void *arg)
         while (xQueueReceive(h->cmdq, cmd, 0) == pdTRUE) {
             handle_cmd(h, cmd);
         }
-        service_listing(h);
-
-        /* Flush data held from a previous full-queue tick first (the queue
-         * drains one event per ui_task iteration; hold beats drop for a
-         * sequential stream tmux cannot self-heal). */
-        while (h->pending_len > 0) {
-            sshm_ev_t pev = {0};
-            pev.type = SSHM_DATA;
-            pev.host = h->host;
-            pev.tab = h->pending_tab;
-            pev.data_len = h->pending_len;
-            memcpy(pev.data, h->pending, (size_t)h->pending_len);
-            if (xQueueSend(s_evq, &pev, 0) != pdTRUE) {
-                break; /* still full: stop reading, backpressure */
-            }
-            memmove(h->pending, h->pending + h->pending_len,
-                    (size_t)(SSHM_DATA_MAX - h->pending_len));
-            h->pending_len = 0;
-        }
-
-        for (int i = 0; i < MAX_CHANS; i++) {
-            chan_t *c = &h->chans[i];
-            if (!c->alive) {
-                continue;
-            }
-            /* Drain in bursts: a btop frame is dozens of chunks; one read per
-             * loop would lag the burst behind the 5 ms tick. */
-            bool dead = false;
-            for (int r = 0; r < 8; r++) {
-                int n = ssh_channel_read_timeout(c->ch, buf, SSHM_DATA_MAX, 0, 10);
-                if (n > 0) {
-                    h->last_activity = esp_timer_get_time();
-                    sshm_ev_t pev = {0};
-                    pev.type = SSHM_DATA;
-                    pev.host = h->host;
-                    pev.tab = c->tab;
-                    pev.data_len = n;
-                    memcpy(pev.data, buf, (size_t)n);
-                    if (xQueueSend(s_evq, &pev, 0) != pdTRUE) {
-                        if (h->pending_len + n <= SSHM_DATA_MAX) {
-                            memcpy(h->pending + h->pending_len, buf, (size_t)n);
-                            h->pending_len += n;
-                            h->pending_tab = c->tab;
-                        } else {
-                            /* pending full too: block until the queue drains
-                             * (libssh buffers behind us) — never drop: a lost
-                             * chunk garbles btop until its next redraw */
-                            if (xQueueSend(s_evq, &pev,
-                                           pdMS_TO_TICKS(500)) != pdTRUE) {
-                                ESP_LOGW(TAG, "h%d data ev dropped (%d bytes)",
-                                         h->host, n);
-                            }
-                        }
-                        break;
-                    }
-                    continue;
-                } else if (n == SSH_ERROR) {
-                    ESP_LOGW(TAG, "h%d chan %d read error: %s", h->host, c->tab,
-                             ssh_get_error(h->ses));
-                    chan_release(h, c);
-                    c->wanted = false;
-                    recount_refcount(h);
-                    ev->type = SSHM_EOF;
-                    ev->host = h->host;
-                    ev->tab = c->tab;
-                    post_ev(ev);
-                    dead = true;
-                    break;
-                } else {
-                    break; /* n == 0 (timeout) or SSH_AGAIN: quiet for now */
-                }
-            }
-            if (dead) {
-                continue;
-            }
-            /* Drain stderr first: unread stderr keeps is_eof() false. */
-            drain_stderr(c->ch);
-            if (ssh_channel_is_eof(c->ch) || ssh_channel_is_closed(c->ch)) {
-                chan_release(h, c);
-                c->wanted = false;
-                recount_refcount(h);
-                ev->type = SSHM_EOF;
-                ev->host = h->host;
-                ev->tab = c->tab;
-                post_ev(ev);
-                h->last_activity = esp_timer_get_time();
-            }
-        }
-
+        /* Session-lost check FIRST: a keepalive failure below disconnects the
+         * session, and reading freed channel buffers next iteration was a
+         * NULL deref crash (ssh_buffer_get_len, MTVAL=0x4). */
         if (!ssh_is_connected(h->ses)) {
             /* Session lost: keep the tabs, reconnect, then re-attach. */
             ESP_LOGW(TAG, "h%d session lost, reconnecting", h->host);
@@ -795,6 +720,100 @@ static void host_task(void *arg)
             recount_refcount(h);
             last_ka = esp_timer_get_time();
             continue;
+        }
+        service_listing(h);
+
+        /* Flush data held from a previous full-queue tick first (the queue
+         * drains one event per ui_task iteration; hold beats drop for a
+         * sequential stream tmux cannot self-heal). */
+        while (h->pend_count > 0) {
+            pend_rec_t *r = &((pend_rec_t *)h->pend)[h->pend_head];
+            sshm_ev_t pev = {0};
+            pev.type = SSHM_DATA;
+            pev.host = h->host;
+            pev.tab = r->tab;
+            pev.data_len = r->len;
+            memcpy(pev.data, r->data, (size_t)r->len);
+            if (xQueueSend(s_evq, &pev, 0) != pdTRUE) {
+                break; /* still full: stop flushing, keep the rest */
+            }
+            h->pend_head = (h->pend_head + 1) % PEND_CAP;
+            h->pend_count--;
+        }
+
+        for (int i = 0; i < MAX_CHANS; i++) {
+            chan_t *c = &h->chans[i];
+            if (!c->alive) {
+                continue;
+            }
+            /* Drain in bursts: a btop frame is dozens of chunks; one read per
+             * loop would lag the burst behind the 5 ms tick. */
+            bool dead = false;
+            for (int r = 0; r < 8; r++) {
+                int n = ssh_channel_read_timeout(c->ch, buf, SSHM_DATA_MAX, 0, 10);
+                if (n > 0) {
+                    h->last_activity = esp_timer_get_time();
+                    sshm_ev_t pev = {0};
+                    pev.type = SSHM_DATA;
+                    pev.host = h->host;
+                    pev.tab = c->tab;
+                    pev.data_len = n;
+                    memcpy(pev.data, buf, (size_t)n);
+                    if (xQueueSend(s_evq, &pev, 0) != pdTRUE) {
+                        /* Queue full: hold in the ring (tab + data). Never
+                         * block the SSH read — libssh buffers behind us and
+                         * the UI catches up in one coalesced render. Ring
+                         * full (sustained overload): overwrite oldest, loud. */
+                        pend_rec_t *ring = (pend_rec_t *)h->pend;
+                        if (h->pend_count < PEND_CAP) {
+                            pend_rec_t *r = &ring[(h->pend_head + h->pend_count) % PEND_CAP];
+                            r->tab = c->tab;
+                            r->len = n;
+                            memcpy(r->data, buf, (size_t)n);
+                            h->pend_count++;
+                        } else {
+                            pend_rec_t *r = &ring[h->pend_head];
+                            r->tab = c->tab;
+                            r->len = n;
+                            memcpy(r->data, buf, (size_t)n);
+                            h->pend_head = (h->pend_head + 1) % PEND_CAP;
+                            ESP_LOGW(TAG, "h%d pend ring full, oldest chunk overwritten",
+                                     h->host);
+                        }
+                        break;
+                    }
+                    continue;
+                } else if (n == SSH_ERROR) {
+                    ESP_LOGW(TAG, "h%d chan %d read error: %s", h->host, c->tab,
+                             ssh_get_error(h->ses));
+                    chan_release(h, c);
+                    c->wanted = false;
+                    recount_refcount(h);
+                    ev->type = SSHM_EOF;
+                    ev->host = h->host;
+                    ev->tab = c->tab;
+                    post_ev(ev);
+                    dead = true;
+                    break;
+                } else {
+                    break; /* n == 0 (timeout) or SSH_AGAIN: quiet for now */
+                }
+            }
+            if (dead) {
+                continue;
+            }
+            /* Drain stderr first: unread stderr keeps is_eof() false. */
+            drain_stderr(c->ch);
+            if (ssh_channel_is_eof(c->ch) || ssh_channel_is_closed(c->ch)) {
+                chan_release(h, c);
+                c->wanted = false;
+                recount_refcount(h);
+                ev->type = SSHM_EOF;
+                ev->host = h->host;
+                ev->tab = c->tab;
+                post_ev(ev);
+                h->last_activity = esp_timer_get_time();
+            }
         }
 
         int64_t now = esp_timer_get_time();
@@ -919,7 +938,8 @@ void sshm_init(void)
             s_hosts[i].cmdq = xQueueCreate(CMD_QUEUE_LEN, sizeof(cmd_t));
         }
         s_hosts[i].list_acc = heap_caps_malloc(SSHM_DATA_MAX, MALLOC_CAP_SPIRAM);
-        s_hosts[i].pending = heap_caps_malloc(SSHM_DATA_MAX, MALLOC_CAP_SPIRAM);
+        s_hosts[i].pend = heap_caps_malloc(PEND_CAP * sizeof(pend_rec_t),
+                                           MALLOC_CAP_SPIRAM);
     }
     sshkey_load(); /* on-device SSH identity (NVS); generated on first use */
 }
