@@ -49,6 +49,15 @@ config CYBERDECK_BAT_ADC_GPIO
     int "Battery ADC GPIO (BAT_ADC net; -1 = disable voltage label)"
     default -1
 
+config CYBERDECK_PERF
+    bool "Perf measurement instrumentation (stats task + feed counter + autotest)"
+    default n
+    help
+        Measurement build only (enabled via sdkconfig.defaults.perfmeas, see
+        CMakeLists): periodic log of display fps, internal/PSRAM heap free/min
+        and terminal feed throughput; once tailnet peers appear it auto-opens a
+        tmux tab running btop as reproducible load. Off in production builds.
+
 config CYBERDECK_TAILSCALE
     bool "Join a tailnet via Tailscale (MicroLink)"
     default y

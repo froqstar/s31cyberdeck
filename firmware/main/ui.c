@@ -1896,6 +1896,14 @@ static void build_ui(void)
 
 /* ---- ui task: events, top bar, wifi refresh ---- */
 
+#if CONFIG_CYBERDECK_PERF
+/* Perf autotest: once tailnet peers are visible and no overlay covers the
+ * screen, auto-open a tmux tab running btop — reproducible render load with
+ * no human in the loop. Stats land in the perf task's PERF lines. */
+static bool s_perf_started;
+static int s_perf_host = -1, s_perf_tid = -1;
+#endif
+
 static void handle_event(const sshm_ev_t *ev)
 {
     switch (ev->type) {
@@ -1945,6 +1953,12 @@ static void handle_event(const sshm_ev_t *ev)
         break;
     }
     case SSHM_TAB_OPEN:
+#if CONFIG_CYBERDECK_PERF
+        if (s_perf_started && ev->host == s_perf_host && ev->tab == s_perf_tid) {
+            sshm_send_input(ev->host, ev->tab, (const uint8_t *)"btop\r", 5);
+            ESP_LOGI("perf", "autotest: btop sent to tab %d", ev->tab);
+        }
+#endif
         break;
     default:
         break;
@@ -1958,6 +1972,9 @@ static void ui_task(void *arg)
     int64_t last_topbar = 0;
     int64_t last_wifi = 0;
     int64_t last_prov = 0;
+#if CONFIG_CYBERDECK_PERF
+    int64_t last_perf = 0;
+#endif
     for (;;) {
         bool got = sshm_next_event(&ev, 50);
         if (got) {
@@ -1991,6 +2008,20 @@ static void ui_task(void *arg)
                 lvgl_display_unlock();
             }
         }
+#if CONFIG_CYBERDECK_PERF
+        if (!s_perf_started && now - last_perf > 1000000LL &&
+            sshm_host_count() > 0 && !ui_prov_active() && !ui_lock_active()) {
+            last_perf = now;
+            if (lvgl_display_lock(300)) {
+                add_tab(0, "cyberdeck-perf", 0);
+                s_perf_started = true;
+                s_perf_host = 0;
+                s_perf_tid = n_tabs ? tabs[n_tabs - 1].tid : -1;
+                ESP_LOGI("perf", "autotest: opened tab tid=%d", s_perf_tid);
+                lvgl_display_unlock();
+            }
+        }
+#endif
     }
 }
 

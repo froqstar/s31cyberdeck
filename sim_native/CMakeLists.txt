@@ -57,6 +57,7 @@ configure_file(${SIM_DIR}/sim_config.h.in ${CMAKE_BINARY_DIR}/sim_config.h @ONLY
 if(SDL2_FOUND)
 add_executable(cyberdeck_sim
     ${MAIN_DIR}/sshmgr.c
+    ${MAIN_DIR}/perf.c
     ${MAIN_DIR}/term.c
     ${MAIN_DIR}/fonts/spleen16.c
     ${MAIN_DIR}/fonts/spleen12.c
@@ -94,6 +95,7 @@ endif()
 add_executable(cyberdeck_sim_ui
     ${MAIN_DIR}/ui.c
     ${MAIN_DIR}/sshmgr.c
+    ${MAIN_DIR}/perf.c
     ${MAIN_DIR}/term.c
     ${MAIN_DIR}/fonts/spleen16.c
     ${MAIN_DIR}/fonts/spleen12.c

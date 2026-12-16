@@ -33,6 +33,9 @@ CONFIG_ML_NVS_MAX_PEERS=16
 # deep chains (esp_wifi_connect etc.); IDF default 2304 overflowed on first
 # hardware boot (stack protection fault in on_wifi_event).
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=6144
+# Skip the boot-time PSRAM memtest: saves seconds of boot; the corruption
+# check is traded for startup speed (PSRAM is exercised by normal use anyway).
+# CONFIG_SPIRAM_MEMTEST is not set
 # QR widget for the tailnet pairing panel (LVGL built-in).
 CONFIG_LV_USE_QRCODE=y
 # mdi.c (lv_font_conv --format lvgl) uses RLE-compressed glyph bitmaps

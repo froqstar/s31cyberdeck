@@ -22,6 +22,11 @@
 #include "esp_log.h"
 #include "lvgl.h"
 
+#if CONFIG_CYBERDECK_PERF
+#include "esp_memory_utils.h"
+#include "esp_timer.h"
+#endif
+#include "perf.h"
 #include "term.h"
 
 /* scrollback depth in lines (PSRAM). Tunable; ~1 MB at 128 cols. */
@@ -106,7 +111,7 @@ static lv_color_t c256_to_lv(int c)
 
 static cell_t *screen(term_t *t)
 {
-    return t->alt ? t->cells_alt : t->cells;
+    return (t->alt && t->cells_alt) ? t->cells_alt : t->cells;
 }
 
 static cell_t cell_blank(term_t *t)
@@ -160,7 +165,9 @@ static void clear_screen(term_t *t)
     cell_t b = cell_blank(t);
     for (int i = 0; i < t->cols * t->rows; i++) {
         t->cells[i] = b;
-        t->cells_alt[i] = b;
+        if (t->cells_alt) {
+            t->cells_alt[i] = b;
+        }
     }
     t->cx = t->cy = 0;
     t->top = 0;
@@ -492,6 +499,7 @@ static void esc_dispatch(term_t *t, char c)
 
 void term_feed(term_t *t, const uint8_t *data, int len)
 {
+    perf_feed_count(len);
     /* Parser state persists across calls: SSH delivers data in chunks, so an
      * escape sequence can be split mid-way. Load persisted state, parse, save
      * it back. params[] is written through the pointer into the struct. */
@@ -935,10 +943,16 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
 static void term_draw_cb(lv_event_t *e)
 {
     g_term_draws++;
+#if CONFIG_CYBERDECK_PERF
+    int64_t t0 = esp_timer_get_time();
+#endif
     lv_layer_t *layer = lv_event_get_layer(e);
     lv_obj_t *obj = lv_event_get_current_target(e);
     term_t *t = lv_obj_get_user_data(obj);
     if (!t || !t->cells) {
+#if CONFIG_CYBERDECK_PERF
+        perf_draw_accum(esp_timer_get_time() - t0);
+#endif
         return;
     }
 
@@ -1039,6 +1053,9 @@ static void term_draw_cb(lv_event_t *e)
             lv_draw_label(layer, &ld, &a);
         }
     }
+#if CONFIG_CYBERDECK_PERF
+    perf_draw_accum(esp_timer_get_time() - t0);
+#endif
 }
 
 /* ---------- lifecycle ---------- */
@@ -1046,8 +1063,26 @@ static void term_draw_cb(lv_event_t *e)
 static void alloc_cells(term_t *t)
 {
     size_t n = (size_t)t->cols * t->rows * sizeof(cell_t);
-    t->cells = heap_caps_malloc(n * 2, MALLOC_CAP_SPIRAM);
-    t->cells_alt = t->cells ? (cell_t *)((uint8_t *)t->cells + n) : NULL;
+    /* Main screen: read every frame by the draw handler, written on every VT
+     * feed — prefer internal SRAM (faster, no contention with RGB scanout),
+     * PSRAM fallback when internal is short. Alt screen (?1049) is cold:
+     * PSRAM only. */
+    t->cells = heap_caps_malloc_prefer(n, 2, MALLOC_CAP_INTERNAL,
+                                       MALLOC_CAP_SPIRAM);
+    t->cells_alt = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+#if CONFIG_CYBERDECK_PERF
+    ESP_LOGI("term", "cells %p %s %u B (int_free=%u int_largest=%u) | "
+                     "alt %p %s %u B",
+             t->cells,
+             t->cells ? (esp_ptr_internal(t->cells) ? "SRAM" : "PSRAM") : "NULL",
+             (unsigned)n,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             t->cells_alt,
+             t->cells_alt ? (esp_ptr_internal(t->cells_alt) ? "SRAM" : "PSRAM")
+                          : "NULL",
+             (unsigned)n);
+#endif
 }
 
 static void alloc_sb(term_t *t)
@@ -1060,6 +1095,11 @@ static void alloc_sb(term_t *t)
         t->sb_len = 0; /* scrollback disabled if PSRAM exhausted */
         ESP_LOGW("term", "no PSRAM for scrollback");
     }
+#if CONFIG_CYBERDECK_PERF
+    ESP_LOGI("term", "scrollback %p %s %u B", t->sb,
+             t->sb ? (esp_ptr_internal(t->sb) ? "SRAM" : "PSRAM") : "NULL",
+             (unsigned)n);
+#endif
     t->sb_head = 0;
     t->sb_count = 0;
     t->sb_off = 0;
@@ -1108,6 +1148,9 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
     if (t->cells) {
         heap_caps_free(t->cells);
         t->cells = NULL;
+    }
+    if (t->cells_alt) {
+        heap_caps_free(t->cells_alt);
         t->cells_alt = NULL;
     }
     if (t->sb) {
@@ -1142,6 +1185,9 @@ void term_destroy(term_t *t)
     }
     if (t->cells) {
         heap_caps_free(t->cells);
+    }
+    if (t->cells_alt) {
+        heap_caps_free(t->cells_alt);
     }
     if (t->sb) {
         heap_caps_free(t->sb);

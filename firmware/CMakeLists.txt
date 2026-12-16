@@ -13,6 +13,13 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.app")
     list(APPEND SDKCONFIG_DEFAULTS "sdkconfig.defaults.app")
 endif()
+# Measurement overlay (CYBERDECK_PERFMEAS=1 idf.py build): turns on
+# CONFIG_CYBERDECK_PERF (stats task + feed counter + autotest). Production
+# builds never see it.
+if("$ENV{CYBERDECK_PERFMEAS}" STREQUAL "1")
+    list(APPEND SDKCONFIG_DEFAULTS "sdkconfig.defaults.perfmeas")
+    message(STATUS "perfmeas overlay enabled")
+endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(cyberdeck)

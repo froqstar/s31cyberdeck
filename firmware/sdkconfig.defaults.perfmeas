@@ -1,0 +1,5 @@
+# Measurement overlay — applied only when CYBERDECK_PERFMEAS=1 (CMakeLists).
+# Baseline vs. change comparisons: keep this file identical across both builds
+# so instrumentation overhead is equal.
+CONFIG_CYBERDECK_PERF=y
+CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS=y

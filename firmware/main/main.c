@@ -12,6 +12,7 @@
 #include "kbd.h"
 #include "ml.h"
 #include "net.h"
+#include "perf.h"
 #include "prov.h"
 #include "sshmgr.h"
 #include "ui.h"
@@ -43,5 +44,6 @@ void app_main(void)
         ml_init();
     }
 
+    perf_init();
     ESP_LOGI(TAG, "cyberdeck up");
 }

@@ -7,6 +7,7 @@ idf_component_register(
         "kbd.c"
         "usbkbd.c"
         "prov.c"
+        "perf.c"
         "term.c"
         "sshmgr.c"
         "sshkey.c"
