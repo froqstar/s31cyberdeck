@@ -129,7 +129,7 @@ UI (WiFi picker: connect/forget).
 
 | Module | Role |
 |---|---|
-| `display.c` | BMGR `display_lcd` (generic RGB 1024x600) + `esp_lvgl_adapter` + backlight (LEDC ch1, GPIO52) |
+| `display.c` | BMGR `display_lcd` (generic RGB 1024x600) + `esp_lvgl_adapter` + backlight (LEDC ch1, GPIO52) with brightness API (`display_set_brightness_pct`/`display_step_brightness`, 10–100 % in 10 % steps, top-bar −/+ buttons) |
 | `ui.c` | Port of `sim/main.c`: top bar, panes, tab bars, dropdowns, WiFi picker, split toggle |
 | `term.c` | VT100-subset terminal: cell grid + `lv_draw_label` renderer (SGR 16/256/24-bit, cursor, ?1049 alt screen, scroll region, pseudo-bold) + PSRAM scrollback ring |
 | `sshmgr.c` | Runtime host list (fed from tailnet peers via `sshm_set_hosts`, cap `SSHM_MAX_HOSTS`), one libssh session per host, one channel per tmux view (`tmux new -A -s NAME`); in-memory pubkey auth (`ssh_userauth_publickey`), one retry on cold connect; per-host command queue + shared event queue (PSRAM-backed); auto-reconnect with backoff; non-blocking `tmux ls`; keepalive |
@@ -147,7 +147,7 @@ calls are not thread-safe); UI mutations run in `ui_task` under
 `main/fonts/` = lv_font_conv output (bitmap, embedded — no runtime TTF parsing):
 - `spleen16.c` — Spleen 8x16 @16px, 1bpp (UI + single-view terminal, 128 cols)
 - `spleen12.c` — Spleen 6x12 @12px, 1bpp (split-view terminal, 85 cols ≥ btop's 80)
-- `mdi.c` — Material Design Icons subset @20px, 4bpp (split/arrows/plus/wifi/minus/key)
+- `mdi.c` / `mdi_big.c` — Material Design Icons subsets @20px / @30px (top bar), 4bpp (split/arrows/plus/wifi/minus/key/brightness)
 
 Regenerate with `npx lv_font_conv` (see `../UI.md` §2 for codepoints).
 

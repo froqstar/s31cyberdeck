@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#if defined(__linux__) && !defined(ESP_PLATFORM)
+#include <netinet/tcp.h> /* sim only: glibc keeps TCP_KEEP* here */
+#endif
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"

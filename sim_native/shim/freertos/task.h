@@ -11,6 +11,7 @@ BaseType_t xTaskCreate(TaskFunction_t pxTaskCode, const char *pcName,
                        UBaseType_t uxPriority, TaskHandle_t *pxCreatedTask);
 void vTaskDelete(TaskHandle_t xTaskToDelete);
 void vTaskDelay(TickType_t xTicksToDelay);
+void vTaskGetRunTimeStats(char *pcWriteBuffer);
 
 #ifdef __cplusplus
 }

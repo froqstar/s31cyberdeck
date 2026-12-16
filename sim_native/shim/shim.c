@@ -5,6 +5,7 @@
 #include "freertos/task.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -198,4 +199,21 @@ void vTaskDelay(TickType_t ticks)
         }
     }
     usleep((useconds_t)ticks * 1000u);
+}
+
+/* Run-time stats shim: idle counters grow with wall time => ui.c computes
+ * ~0% load (the deck's render loop is the only real work here). */
+void vTaskGetRunTimeStats(char *buf)
+{
+    static int64_t last_us;
+    static unsigned long long idle_us;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+    if (last_us) {
+        idle_us += (unsigned long long)(now - last_us);
+    }
+    last_us = now;
+    snprintf(buf, 2048, "IDLE0\t%llu\t\t 100.00 %%\nIDLE1\t%llu\t\t 100.00 %%\n",
+             idle_us, idle_us);
 }

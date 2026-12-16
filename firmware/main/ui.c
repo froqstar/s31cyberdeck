@@ -63,6 +63,8 @@ extern const lv_font_t font_mdi_big;
 #define MDI_WIFI_4       0xF0928
 #define MDI_MINUS        0xF0374
 #define MDI_KEY          0xF0306
+#define MDI_BRIGHT_LOW   0xF00DE /* brightness-5 (dim) */
+#define MDI_BRIGHT_HIGH  0xF00DF /* brightness-6 (bright) */
 
 /* ---- state ---- */
 typedef struct {
@@ -87,6 +89,7 @@ static lv_obj_t *pane[2], *termbox[2], *bar[2], *pane_line[2];
 static lv_group_t *grp;
 static lv_obj_t *ssid_lbl = NULL, *wifi_icon_lbl = NULL, *volt_lbl = NULL;
 static lv_obj_t *cpu_lbl = NULL;
+static lv_obj_t *bright_lbl = NULL;
 
 /* dropdown state */
 typedef enum { DD_HOSTS, DD_AWAIT, DD_SESS } dd_state_t;
@@ -627,6 +630,27 @@ static void arrow_left_cb(lv_event_t *e)
 static void arrow_right_cb(lv_event_t *e)
 {
     move_tab(+1);
+}
+
+static void bright_lbl_update(void)
+{
+    if (!bright_lbl) {
+        return;
+    }
+    char b[8];
+    snprintf(b, sizeof(b), "%d%%", display_brightness_pct());
+    lv_label_set_text(bright_lbl, b);
+}
+
+static void bright_down_cb(lv_event_t *e)
+{
+    display_step_brightness(-1);
+    bright_lbl_update();
+}
+static void bright_up_cb(lv_event_t *e)
+{
+    display_step_brightness(+1);
+    bright_lbl_update();
 }
 
 /* ---- overlay mode helper ---- */
@@ -1932,6 +1956,14 @@ static void build_ui(void)
     ssid_lbl = mk_label(topbar, "--");
     lv_obj_t *wifi_btn = mk_icon_btn_big(topbar, wifi_cp(), C_BTN, C_FG, wifi_open_cb, NULL, 4);
     lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
+    /* backlight brightness: dim / bright buttons + percent label */
+    lv_obj_t *b_dn = mk_icon_btn_big(topbar, MDI_BRIGHT_LOW, C_BTN, C_FG, bright_down_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(b_dn, LV_OPA_TRANSP, 0);
+    char bb[8];
+    snprintf(bb, sizeof(bb), "%d%%", display_brightness_pct());
+    bright_lbl = mk_label(topbar, bb);
+    lv_obj_t *b_up = mk_icon_btn_big(topbar, MDI_BRIGHT_HIGH, C_BTN, C_FG, bright_up_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(b_up, LV_OPA_TRANSP, 0);
     /* keep the icon label for periodic refresh */
     wifi_icon_lbl = lv_obj_get_child(wifi_btn, 0);
     /* nudge the top-bar glyphs down (they render ~2px high on the panel) */
@@ -1940,6 +1972,8 @@ static void build_ui(void)
     }
     lv_obj_align(lv_obj_get_child(key_btn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     lv_obj_align(lv_obj_get_child(wifi_btn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
+    lv_obj_align(lv_obj_get_child(b_dn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
+    lv_obj_align(lv_obj_get_child(b_up, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     int mv = net_battery_mv();
     char vb[16];
     if (mv >= 0) {

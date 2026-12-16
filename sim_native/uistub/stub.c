@@ -45,6 +45,21 @@ void lvgl_display_unlock(void) { pthread_mutex_unlock(&g_lvgl_lock); }
 
 esp_err_t display_init(void) { return ESP_OK; }
 
+/* ---- backlight brightness (display.h) ---- */
+static int g_bl_pct = 40;
+int display_brightness_pct(void) { return g_bl_pct; }
+void display_set_brightness_pct(int pct)
+{
+    if (pct < 10) {
+        pct = 10;
+    }
+    if (pct > 100) {
+        pct = 100;
+    }
+    g_bl_pct = pct;
+}
+void display_step_brightness(int dir) { display_set_brightness_pct(g_bl_pct + dir * 10); }
+
 /* ---- kbd.h ---- */
 void kbd_start(void) {}
 void kbd_set_overlay_mode(bool overlay) { (void)overlay; }

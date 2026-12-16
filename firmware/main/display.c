@@ -16,11 +16,44 @@
 #include "driver/ledc.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
+#include "nvs_flash.h"
 
 #include "display.h"
 
 static const char *TAG = "display";
 static lv_display_t *s_disp;
+
+/* Backlight: LEDC ch1, 10-bit duty (board yaml: gpio 52, 20 kHz). */
+#define BL_MAX_DUTY 1023
+#define BL_MIN_PCT 10
+#define BL_STEP_PCT 10
+/* Persisted across boots: NVS namespace "bl", key "pct" (u8, percent). */
+#define BL_NS "bl"
+#define BL_KEY "pct"
+static int s_bl_pct = 40; /* default: full duty adds load on a USB-only supply */
+static bool s_bl_ready;
+
+static void bl_nvs_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(BL_NS, NVS_READONLY, &h) == ESP_OK) {
+        uint8_t p = 0;
+        if (nvs_get_u8(h, BL_KEY, &p) == ESP_OK && p >= BL_MIN_PCT && p <= 100) {
+            s_bl_pct = p;
+        }
+        nvs_close(h);
+    }
+}
+
+static void bl_nvs_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(BL_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, BL_KEY, (uint8_t)s_bl_pct);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
 
 esp_err_t display_init(void)
 {
@@ -75,8 +108,9 @@ esp_err_t display_init(void)
      * (409/1023, 10-bit) — full duty adds load on a USB-only supply. */
     if (esp_board_manager_check_name("lcd_brightness")) {
         ESP_RETURN_ON_ERROR(esp_board_manager_init_device_by_name("lcd_brightness"), TAG, "backlight init");
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 409); /* 40% of 1023 */
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+        bl_nvs_load();
+        s_bl_ready = true;
+        display_set_brightness_pct(s_bl_pct);
     }
 
     /* Touch: GT911 over I2C (BMGR device lcd_touch) -> LVGL pointer indev.
@@ -104,4 +138,40 @@ bool lvgl_display_lock(int timeout_ms)
 void lvgl_display_unlock(void)
 {
     esp_lv_adapter_unlock();
+}
+
+int display_brightness_pct(void)
+{
+    return s_bl_pct;
+}
+
+void display_set_brightness_pct(int pct)
+{
+    if (pct < BL_MIN_PCT) {
+        pct = BL_MIN_PCT;
+    }
+    if (pct > 100) {
+        pct = 100;
+    }
+    s_bl_pct = pct;
+    if (!s_bl_ready) {
+        return;
+    }
+    /* plain set+update (NOT ledc_set_duty_and_update: that is the fade API and
+     * needs ledc_fade_func_install, which nothing here calls -> ESP_FAIL).
+     * Single writer: LVGL callbacks on the adapter task. */
+    esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1,
+                                  (uint32_t)pct * BL_MAX_DUTY / 100);
+    if (err == ESP_OK) {
+        err = ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "bl duty %d%% rejected: %s", pct, esp_err_to_name(err));
+    }
+    bl_nvs_save();
+}
+
+void display_step_brightness(int dir)
+{
+    display_set_brightness_pct(s_bl_pct + dir * BL_STEP_PCT);
 }
