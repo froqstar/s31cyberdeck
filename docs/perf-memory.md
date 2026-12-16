@@ -178,9 +178,22 @@ each) + u8 attr = 10 B → 46080 B/screen. Split view: 85 cols (spleen12).
    fewer), draw_avg 125.7 → 118.5 ms mean (**~6 %**) — far less than the
    call reduction implies: per-glyph `lv_draw_image` still pays
    decoder-open/draw-task machinery per glyph. Verdict: keep (small real
-   win, no regression); remaining lever is the bypass renderer writing
-   mask pixels straight into the framebuffer, skipping LVGL draw tasks
-   for glyphs entirely.
+   win, no regression).
+
+   **RESULT (bypass renderer, 2026-12-16, on-device autotest) — REJECTED:**
+   Built the full bypass (terminal widget writes pixels straight into the
+   framebuffer, zero LVGL draw tasks; ASCII glyphs added to the mask table,
+   524 glyphs / 58 KB). Two variants measured: per-pixel direct writes →
+   draw_avg ~205 ms; SRAM line buffer + one memcpy per row → ~300 ms. Both
+   far worse than the 118 ms LVGL path. Conclusion: the ~34 us/task
+   "machinery" theory is wrong — LVGL's sw blend loops are already near the
+   hardware limit for these small ops, and hand-rolled per-pixel writes to
+   the PSRAM framebuffer are 2-3x slower (byte stores, per-pixel color
+   conversion, no aligned burst staging). Per-task overhead is NOT where
+   the time goes; pixel throughput is. Reverted (term.c back to the mask
+   commit). Do not retry bypass without a word-aligned SRAM staging +
+   DMA-burst design that beats LVGL's own flush path — §4's gate failure
+   already pointed this way.
 3. **FETCH_INSTRUCTIONS=n** experiment (§3.4) — one sdkconfig flip, autotest
    re-run, compare draw_avg.
 4. **SRAM line-buffer flush experiment** — assemble one terminal line in a
