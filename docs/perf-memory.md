@@ -213,7 +213,11 @@ each) + u8 attr = 10 B → 46080 B/screen. Split view: 85 cols (spleen12).
    flat, per-call CPU overhead dominates and staging buffers won't help.
    SRAM cost fits fragmented heap (~36-40 KB largest block); a full-screen
    buffer (660 KB) does not fit at all.
-5. **Runtime stats** for per-task CPU % to confirm the draw-path share.
+5. **Runtime stats** for per-task CPU % — RESOLVED (2026-12-16): top bar now
+   shows per-core busy % + PSRAM % (`ssh-stability.md` §4 has the run-time
+   stats traps: cumulative counters, µs units, single-consumer rule).
+   Draw-path share: lvgl ~55 % of core 1 under dual-btop — renders were never
+   CPU-starved; the freezes were the SSH keepalive reply timeout (§1 there).
 6. Only then: IRAM_ATTR on term_feed/draw hot paths (no IRAM usage in app
    code today; zero-cost to try, small gain expected if #3 shows bus
    contention).
