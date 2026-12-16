@@ -41,3 +41,8 @@ CONFIG_LV_USE_QRCODE=y
 # mdi.c (lv_font_conv --format lvgl) uses RLE-compressed glyph bitmaps
 # (.bitmap_format = 1); without this LVGL refuses the glyphs -> blank icons.
 CONFIG_LV_USE_FONT_COMPRESSED=y
+# Perf: -O2 over -Og; LVGL stays out of IRAM (FAST_MEM_USE_IRAM collides
+# with lvgl's own .iram1 section attributes -> -Werror=attributes).
+# LVGL SW ASM: measured SLOWER (~145 ms/draw vs ~100 with plain C blends),
+# off by default.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

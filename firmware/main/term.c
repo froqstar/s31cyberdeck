@@ -1075,6 +1075,9 @@ static void proc_free(term_t *t)
     t->glyph_img = NULL;
 }
 
+/* Stack row cache for the draw loop; wider grids read PSRAM directly. */
+#define TERM_MAX_COLS 128
+
 static void term_draw_cb(lv_event_t *e)
 {
     g_term_draws++;
@@ -1108,7 +1111,16 @@ static void term_draw_cb(lv_event_t *e)
     char textbuf[256];
 
     for (int y = 0; y < t->rows; y++) {
-        const cell_t *rowp = s + (size_t)y * t->cols;
+        /* PSRAM row locality: the cell loop touches each cell 2-3x (run scan,
+         * text copy); over the octal-PSRAM bus contending with RGB scanout,
+         * a 1 KB stack copy per row is faster than scattered PSRAM reads. */
+        cell_t rowbuf[TERM_MAX_COLS];
+        const cell_t *rowp = rowbuf;
+        if (t->cols <= TERM_MAX_COLS) {
+            memcpy(rowbuf, s + (size_t)y * t->cols, (size_t)t->cols * sizeof(cell_t));
+        } else {
+            rowp = s + (size_t)y * t->cols;
+        }
         int x = 0;
         while (x < t->cols) {
             const cell_t *c = &rowp[x];
@@ -1119,64 +1131,92 @@ static void term_draw_cb(lv_event_t *e)
                 fg = bg;
                 bg = tmp;
             }
-            if (is_procedural_glyph(c->ch)) {
-#if CONFIG_CYBERDECK_PERF
-                perf_call_count(PERF_C_PROC);
-#endif
-                if (!color_eq(bg, t->bg_def)) {
-                    draw_cell_bg(layer, ox, oy, t, x, y, 1, bg);
-                }
-                int gi = proc_index(c->ch);
-                if (t->glyph_img && gi >= 0 && t->glyph_img[gi].data) {
-                    /* one blended A8 image per glyph instead of up to 8 rects */
-                    lv_draw_image_dsc_t id;
-                    lv_draw_image_dsc_init(&id);
-                    id.src = &t->glyph_img[gi];
-                    id.recolor = fg;
-                    lv_area_t a = {
-                        .x1 = ox + x * t->char_w,
-                        .y1 = oy + y * t->line_h,
-                        .x2 = ox + (x + 1) * t->char_w - 1,
-                        .y2 = oy + (y + 1) * t->line_h - 1,
-                    };
-                    lv_draw_image(layer, &id, &a);
-                } else {
-                    glyph_paint_t p = {
-                        .layer = layer, .buf = NULL, .stride = 0,
-                        .w = t->char_w, .h = t->line_h, .color = fg,
-                    };
-                    proc_glyph(&p, ox + x * t->char_w, oy + y * t->line_h, c->ch);
-                }
-                x++;
-                continue;
-            }
-            int x0 = x;
+            /* bg segment: consecutive cells with the same effective bg become
+             * ONE rect (btop bars are long same-bg spans; per-cell rects were
+             * the dominant rect cost). */
+            int xs = x;
             while (x < t->cols) {
-                if (is_procedural_glyph(rowp[x].ch)) break; /* procedural cells end the run */
-                const cell_t *c2 = &rowp[x];
-                lv_color_t f2 = c2->fg, b2 = c2->bg;
-                if (c2->attr & 2) {
+                lv_color_t b2 = rowp[x].bg, f2 = rowp[x].fg;
+                if (rowp[x].attr & 2) {
                     lv_color_t tmp = f2;
                     f2 = b2;
                     b2 = tmp;
                 }
-                if (!color_eq(f2, fg) || !color_eq(b2, bg) || (c2->attr & ~2) != (attr & ~2)) {
-                    break;
-                }
+                if (!color_eq(b2, bg)) break;
                 x++;
             }
-            int tn = x - x0;
-            if (tn <= 0) { x++; continue; } /* safety */
-            if (tn > (int)sizeof(textbuf) - 1) tn = (int)sizeof(textbuf) - 1;
-            for (int i = 0; i < tn; i++) {
-                uint16_t ch = rowp[x0 + i].ch;
-                textbuf[i] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
-            }
-            textbuf[tn] = '\0';
             if (!color_eq(bg, t->bg_def)) {
-                draw_cell_bg(layer, ox, oy, t, x0, y, tn, bg); /* one rect per run */
+                draw_cell_bg(layer, ox, oy, t, xs, y, x - xs, bg);
             }
-            draw_text_run(layer, ox, oy, t, x0, y, textbuf, tn, fg, attr);
+            /* glyphs + text inside [xs, x); runs split on fg/attr only
+             * (bg already covered by the segment rect) */
+            int i = xs;
+            while (i < x) {
+                const cell_t *pc = &rowp[i];
+                if (is_procedural_glyph(pc->ch)) {
+#if CONFIG_CYBERDECK_PERF
+                    perf_call_count(PERF_C_PROC);
+#endif
+                    lv_color_t pfg = pc->fg, pbg = pc->bg;
+                    if (pc->attr & 2) {
+                        lv_color_t tmp = pfg;
+                        pfg = pbg;
+                        pbg = tmp;
+                    }
+                    int gi = proc_index(pc->ch);
+                    if (t->glyph_img && gi >= 0 && t->glyph_img[gi].data) {
+                        /* one blended A8 image per glyph instead of up to 8 rects */
+                        lv_draw_image_dsc_t id;
+                        lv_draw_image_dsc_init(&id);
+                        id.src = &t->glyph_img[gi];
+                        id.recolor = pfg;
+                        lv_area_t a = {
+                            .x1 = ox + i * t->char_w,
+                            .y1 = oy + y * t->line_h,
+                            .x2 = ox + (i + 1) * t->char_w - 1,
+                            .y2 = oy + (y + 1) * t->line_h - 1,
+                        };
+                        lv_draw_image(layer, &id, &a);
+                    } else {
+                        glyph_paint_t gp = {
+                            .layer = layer, .buf = NULL, .stride = 0,
+                            .w = t->char_w, .h = t->line_h, .color = pfg,
+                        };
+                        proc_glyph(&gp, ox + i * t->char_w, oy + y * t->line_h, pc->ch);
+                    }
+                    i++;
+                    continue;
+                }
+                int x0 = i;
+                lv_color_t fg2 = pc->fg, bg2 = pc->bg;
+                uint8_t at2 = pc->attr;
+                if (at2 & 2) {
+                    lv_color_t tmp = fg2;
+                    fg2 = bg2;
+                    bg2 = tmp;
+                }
+                while (i < x) {
+                    if (is_procedural_glyph(rowp[i].ch)) break;
+                    const cell_t *c2 = &rowp[i];
+                    lv_color_t f2 = c2->fg, b2 = c2->bg;
+                    if (c2->attr & 2) {
+                        lv_color_t tmp = f2;
+                        f2 = b2;
+                        b2 = tmp;
+                    }
+                    if (!color_eq(f2, fg2) || (c2->attr & ~2) != (at2 & ~2)) break;
+                    i++;
+                }
+                int tn = i - x0;
+                if (tn <= 0) { i++; continue; } /* safety */
+                if (tn > (int)sizeof(textbuf) - 1) tn = (int)sizeof(textbuf) - 1;
+                for (int k = 0; k < tn; k++) {
+                    uint16_t ch = rowp[x0 + k].ch;
+                    textbuf[k] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '?';
+                }
+                textbuf[tn] = '\0';
+                draw_text_run(layer, ox, oy, t, x0, y, textbuf, tn, fg2, at2);
+            }
         }
     }
 

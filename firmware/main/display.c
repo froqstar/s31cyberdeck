@@ -60,6 +60,9 @@ esp_err_t display_init(void)
      * crash on btop load). Adapter falls back to internal if PSRAM is short. */
     ac.stack_in_psram = true;
     ac.task_stack_size = 16 * 1024;
+    /* Core 1: lwIP/wifi run on core 0; isolating the render task keeps its
+     * cache/PSRAM-bus usage away from packet processing. */
+    ac.task_core_id = 1;
     ESP_RETURN_ON_ERROR(esp_lv_adapter_init(&ac), TAG, "adapter init");
     s_disp = esp_lv_adapter_register_display(&dc);
     if (!s_disp) {

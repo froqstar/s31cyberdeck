@@ -1942,10 +1942,13 @@ static void build_ui(void)
 
 #if CONFIG_CYBERDECK_PERF
 /* Perf autotest: once tailnet peers are visible and no overlay covers the
- * screen, auto-open a tmux tab running btop — reproducible render load with
- * no human in the loop. Stats land in the perf task's PERF lines. */
+ * screen, split the view and auto-open a DIRECT ssh shell (no tmux) in each
+ * pane running btop — two concurrent full-repaint TUIs, the harshest render
+ * load, no human in the loop. Stats land in the perf task's PERF lines. */
 static bool s_perf_started;
-static int s_perf_host = -1, s_perf_tid = -1;
+static int s_perf_host = -1;
+static int s_perf_tids[2];
+static bool s_perf_sent[2];
 #endif
 
 static void handle_event(const sshm_ev_t *ev)
@@ -1998,9 +2001,14 @@ static void handle_event(const sshm_ev_t *ev)
     }
     case SSHM_TAB_OPEN:
 #if CONFIG_CYBERDECK_PERF
-        if (s_perf_started && ev->host == s_perf_host && ev->tab == s_perf_tid) {
-            sshm_send_input(ev->host, ev->tab, (const uint8_t *)"btop\r", 5);
-            ESP_LOGI("perf", "autotest: btop sent to tab %d", ev->tab);
+        if (s_perf_started && ev->host == s_perf_host) {
+            for (int i = 0; i < 2; i++) {
+                if (s_perf_tids[i] == ev->tab && !s_perf_sent[i]) {
+                    s_perf_sent[i] = true;
+                    sshm_send_input(ev->host, ev->tab, (const uint8_t *)"btop\r", 5);
+                    ESP_LOGI("perf", "autotest: btop sent to tab %d", ev->tab);
+                }
+            }
         }
 #endif
         break;
@@ -2063,11 +2071,30 @@ static void ui_task(void *arg)
             sshm_host_count() > 0 && !ui_prov_active() && !ui_lock_active()) {
             last_perf = now;
             if (lvgl_display_lock(300)) {
-                add_tab(0, "cyberdeck-perf", 0, true);
-                s_perf_started = true;
+                if (!split_mode) {
+                    split_mode = true;
+                    lv_obj_clear_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
+                    int cc, rr;
+                    for (int i = 0; i < n_tabs; i++) {
+                        term_grid(tabs[i].pane, &cc, &rr);
+                        term_set_grid(tabs[i].term, cc, rr, term_font(tabs[i].pane));
+                        sshm_resize_tab(tabs[i].host, tabs[i].tid, cc, rr);
+                    }
+                    rebuild_bar(0);
+                    rebuild_bar(1);
+                    show_term(0);
+                    show_term(1);
+                    update_active_pane();
+                }
+                add_tab(0, NULL, 0, false); /* direct shell, pane 0 */
+                s_perf_tids[0] = n_tabs ? tabs[n_tabs - 1].tid : -1;
+                add_tab(0, NULL, 1, false); /* direct shell, pane 1 */
+                s_perf_tids[1] = n_tabs ? tabs[n_tabs - 1].tid : -1;
+                s_perf_sent[0] = s_perf_sent[1] = false;
                 s_perf_host = 0;
-                s_perf_tid = n_tabs ? tabs[n_tabs - 1].tid : -1;
-                ESP_LOGI("perf", "autotest: opened tab tid=%d", s_perf_tid);
+                s_perf_started = true;
+                ESP_LOGI("perf", "autotest: split + 2 shell tabs tids %d,%d",
+                         s_perf_tids[0], s_perf_tids[1]);
                 lvgl_display_unlock();
             }
         }
@@ -2143,5 +2170,7 @@ void ui_init(void)
     ui_lock_show();
     lvgl_display_unlock();
 
-    xTaskCreate(ui_task, "ui", 8192, NULL, 4, NULL);
+    /* Priority 6 = the LVGL worker's: the event drain (batch feed + resize)
+     * must never queue behind rendering during btop bursts. */
+    xTaskCreate(ui_task, "ui", 8192, NULL, 6, NULL);
 }

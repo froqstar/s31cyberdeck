@@ -21,5 +21,9 @@ if("$ENV{CYBERDECK_PERFMEAS}" STREQUAL "1")
     message(STATUS "perfmeas overlay enabled")
 endif()
 
+# -O2 (CONFIG_COMPILER_OPTIMIZATION_PERF) surfaces strncpy-truncation and
+# similar diagnostics in managed components; not our code, keep them non-fatal.
+add_compile_options(-Wno-error=stringop-truncation)
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(cyberdeck)
