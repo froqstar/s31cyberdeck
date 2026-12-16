@@ -6,9 +6,8 @@
  * LV_EVENT_DRAW_MAIN handler: background rect, per-cell bg rects, styled text
  * runs, cursor.
  *
- * No scrollback: the ~1 MB/tab ring was removed for PSRAM headroom; every
- * feed invalidates the whole widget (band tracking went stale on btop-style
- * scattered updates). term_scroll is a no-op.
+ * No scrollback: the ~1 MB/tab ring was removed for PSRAM headroom; each feed
+ * invalidates only its touched row band (term_scroll is a no-op).
  *
  * Supported: printables, CR/LF/BS/TAB, CUP/CUU/CUD/CUF/CUB/CHA/VPA, ED, EL,
  * ECH, DCH, ICH, IL/DL/SD, DECSTBM, SGR (16/256/true, bold/underline/reverse),
@@ -58,6 +57,7 @@ struct term_s {
     bool cursor_visible;
     int utf8_need;    /* continuation bytes still pending (UTF-8 decode state) */
     uint32_t utf8_cp; /* codepoint accumulated so far */
+    int dirty_y0, dirty_y1; /* rows touched by the current feed batch (-1 = none) */
     /* Pre-rendered procedural glyph masks (A8), one per procedural codepoint.
      * Built at grid setup from char_w/line_h; NULL = fall back to rect draws. */
     uint8_t *glyph_a8;
@@ -119,7 +119,17 @@ static cell_t cell_blank(term_t *t)
     return (cell_t){.ch = ' ', .fg = t->fg_def, .bg = t->bg_def, .attr = 0};
 }
 
-/* ---------- scrollback removed ---------- */
+/* Mark grid rows [y0..y1] dirty; term_feed invalidates only that band, so a
+ * one-line echo redraws one row instead of the whole widget (~120 ms full vs
+ * a few ms band). Batches of scattered CUP writes mark the whole span. */
+static void mark_dirty(term_t *t, int y0, int y1)
+{
+    if (y0 < 0) y0 = 0;
+    if (y1 > t->rows - 1) y1 = t->rows - 1;
+    if (y0 > y1) return;
+    if (t->dirty_y0 < 0 || y0 < t->dirty_y0) t->dirty_y0 = y0;
+    if (y1 > t->dirty_y1) t->dirty_y1 = y1;
+}
 
 static void clear_screen(term_t *t)
 {
@@ -133,6 +143,7 @@ static void clear_screen(term_t *t)
     t->cx = t->cy = 0;
     t->top = 0;
     t->bottom = t->rows - 1;
+    mark_dirty(t, 0, t->rows - 1);
 }
 
 static void scroll_up(term_t *t, int top, int bottom, int n)
@@ -144,6 +155,7 @@ static void scroll_up(term_t *t, int top, int bottom, int n)
     if (n > bottom - top + 1) {
         n = bottom - top + 1;
     }
+    mark_dirty(t, top, bottom);
     for (int y = top; y + n <= bottom; y++) {
         memmove(&s[y * t->cols], &s[(y + n) * t->cols], t->cols * sizeof(cell_t));
     }
@@ -164,6 +176,7 @@ static void scroll_down(term_t *t, int top, int bottom, int n)
     if (n > bottom - top + 1) {
         n = bottom - top + 1;
     }
+    mark_dirty(t, top, bottom);
     for (int y = bottom; y - n >= top; y--) {
         memmove(&s[(y + n) * t->cols], &s[y * t->cols], t->cols * sizeof(cell_t));
     }
@@ -214,6 +227,7 @@ static void put_char(term_t *t, uint16_t ch)
             t->cy = t->bottom;
         }
     }
+    mark_dirty(t, t->cy, t->cy);
     s[t->cy * t->cols + t->cx] =
         (cell_t){.ch = ch, .fg = t->pen_fg, .bg = t->pen_bg, .attr = t->pen_attr};
     t->cx++;
@@ -357,16 +371,19 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
         cell_t b = cell_blank(t);
         int mode = pn > 0 ? p[0] : 0;
         if (mode == 0) { /* cursor → end */
+            mark_dirty(t, t->cy, t->rows - 1);
             for (int y = t->cy; y < t->rows; y++) {
                 int from = (y == t->cy) ? t->cx : 0;
                 for (int x = from; x < t->cols; x++) s[y * t->cols + x] = b;
             }
         } else if (mode == 1) { /* start → cursor */
+            mark_dirty(t, 0, t->cy);
             for (int y = 0; y <= t->cy; y++) {
                 int to = (y == t->cy) ? t->cx : t->cols - 1;
                 for (int x = 0; x <= to; x++) s[y * t->cols + x] = b;
             }
         } else { /* all */
+            mark_dirty(t, 0, t->rows - 1);
             for (int i = 0; i < t->cols * t->rows; i++) s[i] = b;
         }
         break;
@@ -379,6 +396,7 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
         if (mode == 0) x0 = t->cx;      /* cursor -> end of line */
         else if (mode == 1) x1 = t->cx; /* start of line -> cursor */
         for (int x = x0; x <= x1 && x < t->cols; x++) s[t->cy * t->cols + x] = b;
+        mark_dirty(t, t->cy, t->cy);
         break;
     }
     case 'X': { /* ECH */
@@ -386,6 +404,7 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
         cell_t b = cell_blank(t);
         int n = a0 ? a0 : 1;
         for (int x = t->cx; x < t->cx + n && x < t->cols; x++) s[t->cy * t->cols + x] = b;
+        mark_dirty(t, t->cy, t->cy);
         break;
     }
     case 'P': { /* DCH */
@@ -394,6 +413,7 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
         int n = a0 ? a0 : 1;
         for (int x = t->cx; x + n < t->cols; x++) s[t->cy * t->cols + x] = s[t->cy * t->cols + x + n];
         for (int x = t->cols - n; x < t->cols; x++) s[t->cy * t->cols + x] = b;
+        mark_dirty(t, t->cy, t->cy);
         break;
     }
     case '@': { /* ICH */
@@ -402,6 +422,7 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
         int n = a0 ? a0 : 1;
         for (int x = t->cols - 1; x >= t->cx + n; x--) s[t->cy * t->cols + x] = s[t->cy * t->cols + x - n];
         for (int x = t->cx; x < t->cx + n && x < t->cols; x++) s[t->cy * t->cols + x] = b;
+        mark_dirty(t, t->cy, t->cy);
         break;
     }
     case 'L': scroll_up(t, t->top, t->bottom, a0 ? a0 : 1); break;
@@ -455,6 +476,7 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
     default:
         break;
     }
+    mark_dirty(t, oldy, t->cy); /* cursor moved or visibility changed */
 }
 
 static void esc_dispatch(term_t *t, char c)
@@ -471,6 +493,7 @@ static void esc_dispatch(term_t *t, char c)
     default:
         break;
     }
+    mark_dirty(t, oldy, t->cy); /* cursor may have moved */
 }
 
 void term_feed(term_t *t, const uint8_t *data, int len)
@@ -479,6 +502,8 @@ void term_feed(term_t *t, const uint8_t *data, int len)
     /* Parser state persists across calls: SSH delivers data in chunks, so an
      * escape sequence can be split mid-way. Load persisted state, parse, save
      * it back. params[] is written through the pointer into the struct. */
+    t->dirty_y0 = -1;
+    t->dirty_y1 = -1;
     int st = t->p_st;
     int *params = t->p_params;
     int pn = t->p_pn;
@@ -586,9 +611,19 @@ void term_feed(term_t *t, const uint8_t *data, int len)
     t->p_st = st;
     t->p_pn = pn;
     t->p_priv = priv;
-    /* Whole-widget redraw per feed: scrollback is gone and btop-style output
-     * touches scattered cells, so band tracking bought staleness, not speed. */
-    lv_obj_invalidate(t->obj);
+    /* Invalidate the touched row band: a full-widget redraw costs ~120 ms,
+     * a one-row echo a few ms. Every cell-writing op marks its rows. */
+    if (t->dirty_y0 >= 0) {
+        lv_area_t full;
+        lv_obj_get_content_coords(t->obj, &full);
+        lv_area_t a = {
+            .x1 = full.x1,
+            .x2 = full.x2,
+            .y1 = full.y1 + t->dirty_y0 * t->line_h,
+            .y2 = full.y1 + (t->dirty_y1 + 1) * t->line_h,
+        };
+        lv_obj_invalidate_area(t->obj, &a);
+    }
 }
 
 static long g_term_draws = 0;
