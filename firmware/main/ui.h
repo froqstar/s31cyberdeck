@@ -35,3 +35,6 @@ void ui_show_host_dropdown(void);
  * ui_sim_tab_term(idx) + term_feed(). */
 int ui_sim_split_demo(const char *s0, const char *s1);
 term_t *ui_sim_tab_term(int idx);
+
+/* Sim-only: force a tab's grid (e.g. deck's 128x36) before feeding. */
+void ui_sim_set_grid(int idx, int cols, int rows);

@@ -7,8 +7,8 @@
 /* VT100-subset terminal: cell grid + lv_draw_label renderer.
  * Supported: printables, CR/LF/BS/TAB, cursor move (CUP/CUU/CUD/CUF/CUB),
  * ED/EL/ECH/DCH/ICH, IL/DL, scroll region (DECSTBM), SGR (16/256/24-bit,
- * bold/underline/reverse), ?25 cursor, ?1049 alt screen, save/restore cursor,
- * line scrollback (PSRAM ring, see term_scroll).
+ * bold/underline/reverse), ?25 cursor, ?1049 alt screen, save/restore cursor.
+ * No scrollback (ring removed for PSRAM headroom; term_scroll is a no-op).
  * Not supported (deliberately): OSC colors, wide chars, mouse. */
 
 typedef struct term_s term_t;
@@ -29,8 +29,10 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font);
 
 int term_cols(const term_t *t);
 int term_rows(const term_t *t);
+
+/* Sim-only: dump the screen grid as plain text (diff harness). */
+void term_dump_grid(const term_t *t);
 lv_obj_t *term_obj(const term_t *t);
 
-/* Scroll the view: delta>0 toward newer (down), delta<0 toward older (up),
- * in lines. No-op when there is no scrollback. Call under the LVGL lock. */
+/* No scrollback: kept for API compatibility, does nothing. */
 void term_scroll(term_t *t, int delta_lines);

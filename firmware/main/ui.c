@@ -300,7 +300,7 @@ static void open_wifi_dialog(void);
 static void rebuild_wifi_list(void);
 static void open_wifi_pwd(int i, const char *ssid);
 static void show_error(const char *msg);
-static void add_tab(int hi, const char *session, int p);
+static void add_tab(int hi, const char *session, int p, bool tmux);
 static void activate_tab(int idx);
 static void close_tab(int idx);
 static int find_tab_by_tid(int host, int tid);
@@ -342,8 +342,12 @@ static void rebuild_bar(int p)
         char t[96]; /* name(63) + ':' + sess(23) + NUL = 88 max */
         snprintf(t, sizeof(t), "%s:%s", hc ? hc->name : "?", tabs[i].sess);
         bool act = (sel_tab == i);
-        mk_btn(bar[p], t, act ? C_ACCENT : C_BTN, act ? C_ON_ACC : C_FG,
-               tab_click_cb, (void *)(intptr_t)i);
+        /* active tab: black bg so it merges with the terminal above;
+         * selection is conveyed by the bg alone (white label). Full bar
+         * height: no strip of bar bg between terminal and tab */
+        lv_obj_t *b = mk_btn(bar[p], t, act ? C_TERM : C_BTN, C_FG,
+                             tab_click_cb, (void *)(intptr_t)i);
+        lv_obj_set_height(b, TABBAR_H);
         count++;
     }
     if (count < TAB_CAP) { /* plus hidden when bar is full */
@@ -424,15 +428,17 @@ static int find_tab_by_tid(int host, int tid)
     return -1;
 }
 
-static void add_tab(int hi, const char *session, int p)
+static void add_tab(int hi, const char *session, int p, bool tmux)
 {
     /* one tab per tmux session: if already open, activate it instead */
-    for (int i = 0; i < n_tabs; i++) {
-        const ssh_host_t *hc = sshm_host_get(hi);
-        if (tabs[i].pane == p && tabs[i].host == hi && hc &&
-            strcmp(tabs[i].sess, session) == 0) {
-            activate_tab(i);
-            return;
+    if (tmux) {
+        for (int i = 0; i < n_tabs; i++) {
+            const ssh_host_t *hc = sshm_host_get(hi);
+            if (tabs[i].pane == p && tabs[i].host == hi && hc &&
+                strcmp(tabs[i].sess, session) == 0) {
+                activate_tab(i);
+                return;
+            }
         }
     }
     if (n_tabs >= MAX_TABS) {
@@ -442,22 +448,25 @@ static void add_tab(int hi, const char *session, int p)
     tabs[n_tabs].tid = next_tid++;
     tabs[n_tabs].pane = p;
     tabs[n_tabs].term = NULL;
-    snprintf(tabs[n_tabs].sess, sizeof(tabs[n_tabs].sess), "%s", session);
+    snprintf(tabs[n_tabs].sess, sizeof(tabs[n_tabs].sess), "%s",
+             tmux ? session : "shell");
     int cols, rows;
     term_grid(p, &cols, &rows);
     tabs[n_tabs].term = term_create(termbox[p], cols, rows, term_font(p));
     n_tabs++;
     activate_tab(n_tabs - 1);
-    sshm_open_tab(hi, tabs[n_tabs - 1].tid, session, cols, rows);
+    sshm_open_tab(hi, tabs[n_tabs - 1].tid, tmux ? session : NULL, cols, rows,
+                  tmux);
 }
 
 /* ---- split / active pane ---- */
 
 static void update_active_pane(void)
 {
+    /* pane accent line removed (blends into the bottom strip): keep both
+     * lines at strip background so nothing draws under the terminal */
     for (int q = 0; q < 2; q++) {
-        lv_obj_set_style_bg_color(pane_line[q],
-                                  (split_mode && q == cur_pane) ? C_ACCENT : C_TERM, 0);
+        lv_obj_set_style_bg_color(pane_line[q], C_BG, 0);
     }
 }
 
@@ -540,6 +549,14 @@ term_t *ui_sim_tab_term(int idx)
     return (idx >= 0 && idx < n_tabs) ? tabs[idx].term : NULL;
 }
 
+void ui_sim_set_grid(int idx, int cols, int rows)
+{
+    if (idx < 0 || idx >= n_tabs || !tabs[idx].term) {
+        return;
+    }
+    term_set_grid(tabs[idx].term, cols, rows, term_font(tabs[idx].pane));
+}
+
 static void move_tab(int dir)
 {
     int p = cur_pane;
@@ -579,6 +596,13 @@ static void move_tab(int dir)
     term_set_grid(t.term, cols, rows, term_font(1 - p));
     sshm_resize_tab(t.host, t.tid, cols, rows);
     active_tab[p] = -1;
+    /* fall back to the next tab still in the source pane, if any */
+    for (int i = 0; i < n_tabs; i++) {
+        if (tabs[i].pane == p) {
+            active_tab[p] = i;
+            break;
+        }
+    }
     active_tab[1 - p] = n_tabs - 1;
     sel_tab = n_tabs - 1;
     cur_pane = 1 - p;
@@ -587,6 +611,11 @@ static void move_tab(int dir)
     show_term(0);
     show_term(1);
     update_active_pane();
+    if (active_tab[p] < 0) {
+        /* pane emptied: invalidate so its background overdraws the
+         * moved widget's old pixels (no ghost content left behind) */
+        lv_obj_invalidate(termbox[p]);
+    }
 }
 
 static void arrow_left_cb(lv_event_t *e)
@@ -662,7 +691,7 @@ static void dd_row_sess_cb(lv_event_t *e)
         return;
     }
     close_dd();
-    add_tab(dd_hi, s_sessions[si], dd_pane);
+    add_tab(dd_hi, s_sessions[si], dd_pane, true);
 }
 
 static void dd_plug_cb(lv_event_t *e)
@@ -738,6 +767,12 @@ void ui_show_host_dropdown(void)
     open_host_dropdown(0);
 }
 
+static void dd_row_ssh_cb(lv_event_t *e)
+{
+    close_dd();
+    add_tab(dd_hi, NULL, dd_pane, false);
+}
+
 static void open_tmux_dropdown(int hi, int p)
 {
     dd_hi = hi;
@@ -767,16 +802,16 @@ static void open_tmux_dropdown(int hi, int p)
     lv_obj_set_width(list, LV_PCT(100));
     lv_obj_set_flex_grow(list, 1);
     style_list(list);
+    /* first entry: plain ssh shell, no tmux */
+    lv_obj_t *ssh_row = style_row(lv_list_add_btn(list, NULL, "ssh session"));
+    lv_obj_add_event_cb(ssh_row, dd_row_ssh_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *first = ssh_row;
     if (s_n_sessions == 0) {
         style_row(lv_list_add_btn(list, NULL, "(no tmux sessions)"));
     }
-    lv_obj_t *first = NULL;
     for (int i = 0; i < s_n_sessions; i++) {
         lv_obj_t *row = style_row(lv_list_add_btn(list, NULL, s_sessions[i]));
         lv_obj_add_event_cb(row, dd_row_sess_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        if (!first) {
-            first = row;
-        }
     }
     lv_obj_t *plug = mk_btn(dd_win, "new tmux session", C_BTN, C_ACCENT, dd_plug_cb, NULL);
     lv_obj_set_width(plug, LV_PCT(100));
@@ -814,7 +849,7 @@ static void create_session_cb(lv_event_t *e)
     prompt_win = NULL;
     prompt_area = NULL;
     set_overlay(false);
-    add_tab(hi, name_buf, p);
+    add_tab(hi, name_buf, p, true);
 }
 
 static void cancel_session_cb(lv_event_t *e)
@@ -1876,22 +1911,18 @@ static void build_ui(void)
         lv_obj_set_style_radius(termbox[i], 0, 0); /* theme card radius rounds
                                                     * the terminal's corners */
 
-        /* bottom strip: fixed 3+TABBAR_H so flex slack can't open a gap */
+        /* bottom strip: fixed TABBAR_H so flex slack can't open a gap */
         lv_obj_t *bottom = lv_obj_create(pane[i]);
-        lv_obj_set_size(bottom, LV_PCT(100), 3 + TABBAR_H);
+        lv_obj_set_size(bottom, LV_PCT(100), TABBAR_H);
         lv_obj_set_flex_flow(bottom, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_all(bottom, 0, 0);
         lv_obj_set_style_pad_row(bottom, 0, 0);
         lv_obj_set_style_bg_color(bottom, C_BG, 0);
         lv_obj_set_style_border_width(bottom, 0, 0);
 
+        /* accent line retired: hidden, tabs sit directly on the terminal */
         pane_line[i] = lv_obj_create(bottom);
-        lv_obj_set_size(pane_line[i], LV_PCT(100), 3);
-        lv_obj_set_style_bg_color(pane_line[i], C_TERM, 0);
-        lv_obj_set_style_bg_opa(pane_line[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(pane_line[i], 0, 0);
-        lv_obj_set_style_radius(pane_line[i], 0, 0);
-        lv_obj_set_style_pad_all(pane_line[i], 0, 0);
+        lv_obj_add_flag(pane_line[i], LV_OBJ_FLAG_HIDDEN);
 
         bar[i] = lv_obj_create(bottom);
         lv_obj_set_size(bar[i], LV_PCT(100), TABBAR_H);
@@ -1991,13 +2022,19 @@ static void ui_task(void *arg)
     for (;;) {
         bool got = sshm_next_event(&ev, 50);
         if (got) {
-            if (lvgl_display_lock(300)) {
-                handle_event(&ev);
-                lvgl_display_unlock();
-            } else {
-                ESP_LOGW("ui", "display lock busy — event type %d dropped",
-                         (int)ev.type);
+            /* never drop: terminal data is sequential (a plain shell has no
+             * tmux-style full-pane redraw to heal lost chunks) — block until
+             * the worker releases the lock. Drain the WHOLE queue under one
+             * lock: per-event lock/unlock lets the adapter render between
+             * chunks of one btop burst (full-widget redraw per chunk → lock
+             * held long → queue backs up → drops). One batch, one render. */
+            while (!lvgl_display_lock(100)) {
             }
+            handle_event(&ev);
+            while (sshm_next_event(&ev, 0)) {
+                handle_event(&ev);
+            }
+            lvgl_display_unlock();
         }
         int64_t now = esp_timer_get_time();
         if (now - last_topbar > 5000000LL) {
@@ -2026,7 +2063,7 @@ static void ui_task(void *arg)
             sshm_host_count() > 0 && !ui_prov_active() && !ui_lock_active()) {
             last_perf = now;
             if (lvgl_display_lock(300)) {
-                add_tab(0, "cyberdeck-perf", 0);
+                add_tab(0, "cyberdeck-perf", 0, true);
                 s_perf_started = true;
                 s_perf_host = 0;
                 s_perf_tid = n_tabs ? tabs[n_tabs - 1].tid : -1;

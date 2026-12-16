@@ -125,7 +125,12 @@ static void feed_file(const char *path, int idx)
     }
     fclose(f);
     if (lvgl_display_lock(100)) {
-        term_feed(t, buf, (int)n);
+        /* feed in small bursts: exposes VT parser state that does not
+         * survive across term_feed calls (deck feeds in arbitrary chunks) */
+        for (long off = 0; off < n; off += 137) {
+            long m = n - off < 137 ? n - off : 137;
+            term_feed(t, buf + off, (int)m);
+        }
         lvgl_display_unlock();
     }
     free(buf);
@@ -140,6 +145,9 @@ int main(int argc, char **argv)
     const char *hosts_arg = NULL;
     const char *split_arg = NULL;
     const char *feed0 = NULL, *feed1 = NULL;
+    const char *grid0 = NULL; /* "128x36": force tab 0's grid before feeding */
+    const char *grid1 = NULL; /* same for tab 1 */
+    bool dump0 = false;
     bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
     bool show_dd = false;
     int seconds = 6;
@@ -159,10 +167,13 @@ int main(int argc, char **argv)
         {"split",   required_argument, 0, 's'},
         {"feed0",   required_argument, 0, 'f'},
         {"feed1",   required_argument, 0, 'g'},
+        {"grid0",   required_argument, 0, 'G'},
+        {"grid1",   required_argument, 0, 'H'},
+        {"dump0",   no_argument,       0, 'X'},
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:f:g:", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:f:g:G:H:X", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -179,6 +190,9 @@ int main(int argc, char **argv)
         case 's': split_arg = optarg; break;
         case 'f': feed0 = optarg; break;
         case 'g': feed1 = optarg; break;
+        case 'G': grid0 = optarg; break;
+        case 'H': grid1 = optarg; break;
+        case 'X': dump0 = true; break;
         }
     }
 
@@ -317,8 +331,25 @@ int main(int argc, char **argv)
         }
         if ((feed0 || feed1) && !feed_sent && el > 1.2) {
             feed_sent = true;
+            if (grid0) {
+                int c, r;
+                if (sscanf(grid0, "%dx%d", &c, &r) == 2) {
+                    ui_sim_set_grid(0, c, r);
+                    fprintf(stderr, "grid0 override: %dx%d\n", c, r);
+                }
+            }
+            if (grid1) {
+                int c, r;
+                if (sscanf(grid1, "%dx%d", &c, &r) == 2) {
+                    ui_sim_set_grid(1, c, r);
+                    fprintf(stderr, "grid1 override: %dx%d\n", c, r);
+                }
+            }
             feed_file(feed0, 0);
             feed_file(feed1, 1);
+            if (dump0) {
+                term_dump_grid(ui_sim_tab_term(0));
+            }
         }
         if (wifi && !wifi_set && el > 1.5) {
             wifi_set = true;

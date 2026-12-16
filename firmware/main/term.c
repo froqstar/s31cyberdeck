@@ -2,13 +2,13 @@
  *
  * Colors are lv_color_t (RGB888 struct in v9); the 256-color palette and
  * true-color SGR params are converted at parse time. Cells live in PSRAM
- * (main + alt screen + scrollback ring); rendering happens in the object's
+ * (main + alt screen); rendering happens in the object's
  * LV_EVENT_DRAW_MAIN handler: background rect, per-cell bg rects, styled text
  * runs, cursor.
  *
- * Scrollback: a PSRAM ring buffer of whole lines. Full-screen scrolls push the
- * line that leaves the top into the ring; Shift+Up/Down/PgUp/PgDn (handled in
- * kbd.c -> ui.c -> term_scroll) move a view offset over ring+live screen.
+ * No scrollback: the ~1 MB/tab ring was removed for PSRAM headroom; every
+ * feed invalidates the whole widget (band tracking went stale on btop-style
+ * scattered updates). term_scroll is a no-op.
  *
  * Supported: printables, CR/LF/BS/TAB, CUP/CUU/CUD/CUF/CUB/CHA/VPA, ED, EL,
  * ECH, DCH, ICH, IL/DL/SD, DECSTBM, SGR (16/256/true, bold/underline/reverse),
@@ -29,8 +29,6 @@
 #include "perf.h"
 #include "term.h"
 
-/* scrollback depth in lines (PSRAM). Tunable; ~1 MB at 128 cols. */
-#define TERM_SB_LINES 1000
 
 typedef struct {
     uint16_t ch;
@@ -48,11 +46,6 @@ struct term_s {
     int char_w, line_h;
     cell_t *cells;     /* cols*rows (main screen) */
     cell_t *cells_alt; /* cols*rows (alt screen) */
-    cell_t *sb;        /* scrollback ring: sb_len*cols */
-    int sb_len;
-    int sb_head; /* index of oldest line when full */
-    int sb_count;
-    int sb_off;  /* view offset: lines scrolled up from the live bottom */
     bool alt;
     int cx, cy;
     bool wrap_pending; /* wrote to last col: wrap+scroll deferred until the
@@ -65,7 +58,6 @@ struct term_s {
     bool cursor_visible;
     int utf8_need;    /* continuation bytes still pending (UTF-8 decode state) */
     uint32_t utf8_cp; /* codepoint accumulated so far */
-    int dirty_y0, dirty_y1; /* rows touched by the current feed batch (-1 = none) */
     /* Pre-rendered procedural glyph masks (A8), one per procedural codepoint.
      * Built at grid setup from char_w/line_h; NULL = fall back to rect draws. */
     uint8_t *glyph_a8;
@@ -127,46 +119,7 @@ static cell_t cell_blank(term_t *t)
     return (cell_t){.ch = ' ', .fg = t->fg_def, .bg = t->bg_def, .attr = 0};
 }
 
-/* Mark grid rows [y0..y1] dirty; term_feed invalidates only that band, so a
- * one-line echo redraws one row instead of the whole widget. */
-static void mark_dirty(term_t *t, int y0, int y1)
-{
-    if (y0 < 0) y0 = 0;
-    if (y1 > t->rows - 1) y1 = t->rows - 1;
-    if (y0 > y1) return;
-    if (t->dirty_y0 < 0 || y0 < t->dirty_y0) t->dirty_y0 = y0;
-    if (y1 > t->dirty_y1) t->dirty_y1 = y1;
-}
-
-/* ---------- scrollback ring ---------- */
-
-/* Push live main-screen line `row` into the ring (oldest kept, newest at end). */
-static void sb_push_line(term_t *t, int row)
-{
-    if (!t->sb || t->sb_len <= 0) {
-        return;
-    }
-    int idx;
-    if (t->sb_count < t->sb_len) {
-        idx = t->sb_count;
-        t->sb_count++;
-    } else {
-        idx = t->sb_head; /* overwrite oldest */
-        t->sb_head = (t->sb_head + 1) % t->sb_len;
-    }
-    memcpy(t->sb + (size_t)idx * t->cols, t->cells + (size_t)row * t->cols,
-           (size_t)t->cols * sizeof(cell_t));
-}
-
-/* Line `i` of the virtual buffer (0..sb_count+rows-1): ring lines first, then
- * the live main screen. Only meaningful on the main screen (not alt). */
-static const cell_t *sb_line_at(term_t *t, int i)
-{
-    if (i < t->sb_count) {
-        return t->sb + (size_t)((t->sb_head + i) % t->sb_len) * t->cols;
-    }
-    return t->cells + (size_t)(i - t->sb_count) * t->cols;
-}
+/* ---------- scrollback removed ---------- */
 
 static void clear_screen(term_t *t)
 {
@@ -180,8 +133,6 @@ static void clear_screen(term_t *t)
     t->cx = t->cy = 0;
     t->top = 0;
     t->bottom = t->rows - 1;
-    t->sb_off = 0;
-    mark_dirty(t, 0, t->rows - 1);
 }
 
 static void scroll_up(term_t *t, int top, int bottom, int n)
@@ -192,20 +143,6 @@ static void scroll_up(term_t *t, int top, int bottom, int n)
     }
     if (n > bottom - top + 1) {
         n = bottom - top + 1;
-    }
-    mark_dirty(t, top, bottom);
-    /* Full-screen scroll on the main screen: the lines leaving the top become
-     * scrollback. Region scrolls (top>0 or partial) do not. */
-    if (top == 0 && bottom == t->rows - 1 && !t->alt && t->sb) {
-        for (int k = 0; k < n; k++) {
-            sb_push_line(t, k);
-        }
-        if (t->sb_off > 0) { /* keep the view anchored to the same content */
-            t->sb_off += n;
-            if (t->sb_off > t->sb_count) {
-                t->sb_off = t->sb_count;
-            }
-        }
     }
     for (int y = top; y + n <= bottom; y++) {
         memmove(&s[y * t->cols], &s[(y + n) * t->cols], t->cols * sizeof(cell_t));
@@ -227,7 +164,6 @@ static void scroll_down(term_t *t, int top, int bottom, int n)
     if (n > bottom - top + 1) {
         n = bottom - top + 1;
     }
-    mark_dirty(t, top, bottom);
     for (int y = bottom; y - n >= top; y--) {
         memmove(&s[(y + n) * t->cols], &s[y * t->cols], t->cols * sizeof(cell_t));
     }
@@ -278,7 +214,6 @@ static void put_char(term_t *t, uint16_t ch)
             t->cy = t->bottom;
         }
     }
-    mark_dirty(t, t->cy, t->cy);
     s[t->cy * t->cols + t->cx] =
         (cell_t){.ch = ch, .fg = t->pen_fg, .bg = t->pen_bg, .attr = t->pen_attr};
     t->cx++;
@@ -422,19 +357,16 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
         cell_t b = cell_blank(t);
         int mode = pn > 0 ? p[0] : 0;
         if (mode == 0) { /* cursor → end */
-            mark_dirty(t, t->cy, t->rows - 1);
             for (int y = t->cy; y < t->rows; y++) {
                 int from = (y == t->cy) ? t->cx : 0;
                 for (int x = from; x < t->cols; x++) s[y * t->cols + x] = b;
             }
         } else if (mode == 1) { /* start → cursor */
-            mark_dirty(t, 0, t->cy);
             for (int y = 0; y <= t->cy; y++) {
                 int to = (y == t->cy) ? t->cx : t->cols - 1;
                 for (int x = 0; x <= to; x++) s[y * t->cols + x] = b;
             }
         } else { /* all */
-            mark_dirty(t, 0, t->rows - 1);
             for (int i = 0; i < t->cols * t->rows; i++) s[i] = b;
         }
         break;
@@ -503,7 +435,6 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
                         t->alt = true;
                     } else if (!set && t->alt) {
                         t->alt = false;
-                        t->sb_off = 0;
                         t->cx = t->saved_cx;
                         t->cy = t->saved_cy;
                         if (t->cx >= t->cols) t->cx = t->cols - 1;
@@ -524,7 +455,6 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
     default:
         break;
     }
-    mark_dirty(t, oldy, t->cy); /* cursor moved or visibility changed */
 }
 
 static void esc_dispatch(term_t *t, char c)
@@ -541,7 +471,6 @@ static void esc_dispatch(term_t *t, char c)
     default:
         break;
     }
-    mark_dirty(t, oldy, t->cy);
 }
 
 void term_feed(term_t *t, const uint8_t *data, int len)
@@ -550,8 +479,6 @@ void term_feed(term_t *t, const uint8_t *data, int len)
     /* Parser state persists across calls: SSH delivers data in chunks, so an
      * escape sequence can be split mid-way. Load persisted state, parse, save
      * it back. params[] is written through the pointer into the struct. */
-    t->dirty_y0 = -1;
-    t->dirty_y1 = -1;
     int st = t->p_st;
     int *params = t->p_params;
     int pn = t->p_pn;
@@ -659,24 +586,13 @@ void term_feed(term_t *t, const uint8_t *data, int len)
     t->p_st = st;
     t->p_pn = pn;
     t->p_priv = priv;
-    /* Invalidate only the touched row band; a scrolled view shows ring lines
-     * that dirty tracking doesn't cover, so fall back to the whole widget. */
-    if (t->sb_off > 0) {
-        lv_obj_invalidate(t->obj);
-    } else if (t->dirty_y0 >= 0) {
-        lv_area_t full;
-        lv_obj_get_content_coords(t->obj, &full);
-        lv_area_t a = {
-            .x1 = full.x1,
-            .x2 = full.x2,
-            .y1 = full.y1 + t->dirty_y0 * t->line_h,
-            .y2 = full.y1 + (t->dirty_y1 + 1) * t->line_h,
-        };
-        lv_obj_invalidate_area(t->obj, &a);
-    }
+    /* Whole-widget redraw per feed: scrollback is gone and btop-style output
+     * touches scattered cells, so band tracking bought staleness, not speed. */
+    lv_obj_invalidate(t->obj);
 }
 
 static long g_term_draws = 0;
+
 void term_debug(term_t *t)
 {
     int nb_main = 0, nb_alt = 0;
@@ -686,9 +602,9 @@ void term_debug(term_t *t)
         if (t->cells_alt && t->cells_alt[i].ch > 32) nb_alt++;
     }
     ESP_LOGI("termdbg",
-             "alt=%d cx=%d cy=%d curvis=%d top=%d bot=%d sb_off=%d sb_count=%d nb_main=%d nb_alt=%d draws=%ld",
+             "alt=%d cx=%d cy=%d curvis=%d top=%d bot=%d nb_main=%d nb_alt=%d draws=%ld",
              t->alt, t->cx, t->cy, t->cursor_visible, t->top, t->bottom,
-             t->sb_off, t->sb_count, nb_main, nb_alt, g_term_draws);
+             nb_main, nb_alt, g_term_draws);
 
     /* dump grid rows to find where GPU lines are */
     for (int y = 0; y < t->rows; y++) {
@@ -1154,19 +1070,10 @@ static void term_draw_cb(lv_event_t *e)
     }
 
     cell_t *s = screen(t);
-    bool scrolled = (t->sb_off > 0) && !t->alt && t->sb && t->sb_count > 0;
     char textbuf[256];
 
     for (int y = 0; y < t->rows; y++) {
-        const cell_t *rowp;
-        if (scrolled) {
-            int i = t->sb_count - t->sb_off + y;
-            if (i < 0) i = 0;
-            if (i >= t->sb_count + t->rows) i = t->sb_count + t->rows - 1;
-            rowp = sb_line_at(t, i);
-        } else {
-            rowp = s + (size_t)y * t->cols;
-        }
+        const cell_t *rowp = s + (size_t)y * t->cols;
         int x = 0;
         while (x < t->cols) {
             const cell_t *c = &rowp[x];
@@ -1238,8 +1145,8 @@ static void term_draw_cb(lv_event_t *e)
         }
     }
 
-    /* cursor only on the live (unscrolled) view */
-    if (!scrolled && t->cursor_visible && t->cx < t->cols && t->cy < t->rows) {
+    /* cursor */
+    if (t->cursor_visible && t->cx < t->cols && t->cy < t->rows) {
         int x = t->cx, y = t->cy;
         draw_cell_bg(layer, ox, oy, t, x, y, 1, t->pen_fg);
         const cell_t *c = &s[y * t->cols + x];
@@ -1292,26 +1199,6 @@ static void alloc_cells(term_t *t)
 #endif
 }
 
-static void alloc_sb(term_t *t)
-{
-    size_t n = (size_t)TERM_SB_LINES * t->cols * sizeof(cell_t);
-    t->sb = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
-    if (t->sb) {
-        t->sb_len = TERM_SB_LINES;
-    } else {
-        t->sb_len = 0; /* scrollback disabled if PSRAM exhausted */
-        ESP_LOGW("term", "no PSRAM for scrollback");
-    }
-#if CONFIG_CYBERDECK_PERF
-    ESP_LOGI("term", "scrollback %p %s %u B", t->sb,
-             t->sb ? (esp_ptr_internal(t->sb) ? "SRAM" : "PSRAM") : "NULL",
-             (unsigned)n);
-#endif
-    t->sb_head = 0;
-    t->sb_count = 0;
-    t->sb_off = 0;
-}
-
 term_t *term_create(lv_obj_t *parent, int cols, int rows, const lv_font_t *font)
 {
     term_t *t = calloc(1, sizeof(term_t));
@@ -1352,18 +1239,16 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
     if (cols <= 0 || rows <= 0) {
         return;
     }
-    if (t->cells) {
-        heap_caps_free(t->cells);
-        t->cells = NULL;
-    }
-    if (t->cells_alt) {
-        heap_caps_free(t->cells_alt);
-        t->cells_alt = NULL;
-    }
-    if (t->sb) {
-        heap_caps_free(t->sb);
-        t->sb = NULL;
-    }
+    /* Preserve content across a resize (pane move / split toggle): copy the
+     * old grid into the new buffers, clear only what's new.
+     * Old free-and-rezero wiped the screen and made moved tabs look dead. */
+    int ocols = t->cols, orows = t->rows;
+    cell_t *oc = t->cells, *oa = t->cells_alt;
+    int ocx = t->cx, ocy = t->cy;
+    t->cells = NULL;
+    t->cells_alt = NULL;
+    heap_caps_free(oc);
+    heap_caps_free(oa);
     t->font = font;
     lv_font_glyph_dsc_t d;
     lv_font_get_glyph_dsc(font, &d, 'M', 'M');
@@ -1372,12 +1257,24 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
     t->cols = cols;
     t->rows = rows;
     alloc_cells(t);
-    alloc_sb(t);
     proc_free(t);
     proc_build(t);
     clear_screen(t);
-    t->dirty_y0 = -1;
-    t->dirty_y1 = -1;
+    /* overlap copy: main + alt screen */
+    int cc = ocols < cols ? ocols : cols;
+    int rr = orows < rows ? orows : rows;
+    if (oc) {
+        for (int y = 0; y < rr; y++) {
+            memcpy(&t->cells[y * cols], &oc[y * ocols], (size_t)cc * sizeof(cell_t));
+        }
+    }
+    if (oa && t->cells_alt) {
+        for (int y = 0; y < rr; y++) {
+            memcpy(&t->cells_alt[y * cols], &oa[y * ocols], (size_t)cc * sizeof(cell_t));
+        }
+    }
+    t->cx = ocx < cols ? ocx : cols - 1;
+    t->cy = ocy < rows ? ocy : rows - 1;
     t->pen_fg = t->fg_def;
     t->pen_bg = t->bg_def;
     t->pen_attr = 0;
@@ -1398,9 +1295,6 @@ void term_destroy(term_t *t)
     if (t->cells_alt) {
         heap_caps_free(t->cells_alt);
     }
-    if (t->sb) {
-        heap_caps_free(t->sb);
-    }
     proc_free(t);
     free(t);
 }
@@ -1408,6 +1302,30 @@ void term_destroy(term_t *t)
 int term_cols(const term_t *t)
 {
     return t ? t->cols : 0;
+}
+
+/* Sim-only: dump the screen grid as plain text (diff harness). */
+void term_dump_grid(const term_t *t)
+{
+    if (!t) {
+        return;
+    }
+    cell_t *s = t->alt ? t->cells_alt : t->cells;
+    for (int y = 0; y < t->rows; y++) {
+        char line[512];
+        int n = 0;
+        for (int x = 0; x < t->cols && n < 500; x++) {
+            uint16_t c = s[y * t->cols + x].ch;
+            line[n++] = c >= 0x20 && c < 0x7f ? (char)c : '?';
+        }
+        while (n > 0 && line[n - 1] == ' ') {
+            n--;
+        }
+        line[n] = '\0';
+        if (n) {
+            printf("%s\n", line);
+        }
+    }
 }
 
 int term_rows(const term_t *t)
@@ -1420,14 +1338,9 @@ lv_obj_t *term_obj(const term_t *t)
     return t ? t->obj : NULL;
 }
 
+/* No scrollback (buffers removed for drawing headroom): scrolling is a no-op. */
 void term_scroll(term_t *t, int delta_lines)
 {
-    if (!t || !t->sb || t->sb_count == 0) {
-        return;
-    }
-    /* delta>0 scrolls toward newer (down), delta<0 toward older (up) */
-    t->sb_off -= delta_lines;
-    if (t->sb_off < 0) t->sb_off = 0;
-    if (t->sb_off > t->sb_count) t->sb_off = t->sb_count;
-    lv_obj_invalidate(t->obj);
+    (void)t;
+    (void)delta_lines;
 }
