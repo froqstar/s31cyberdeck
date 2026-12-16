@@ -2000,10 +2000,17 @@ static void handle_event(const sshm_ev_t *ev)
     switch (ev->type) {
     case SSHM_CONNECTED:
         break;
-    case SSHM_LOST:
+    case SSHM_LOST: {
         /* Session dropped; sshmgr auto-reconnects and re-attaches the open
-         * tabs. Tabs stay in place; tmux redraws them once data resumes. */
+         * tabs. The relogged-in shell (direct) does NOT repaint stale
+         * content, so blank that host's terminals now. */
+        for (int i = 0; i < n_tabs; i++) {
+            if (tabs[i].term && tabs[i].host == ev->host) {
+                term_clear(tabs[i].term);
+            }
+        }
         break;
+    }
     case SSHM_FAILED:
         if (ev->tab >= 0) {
             int idx = find_tab_by_tid(ev->host, ev->tab);

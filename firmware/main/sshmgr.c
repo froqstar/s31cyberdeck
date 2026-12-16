@@ -76,6 +76,7 @@ typedef struct {
     int pend_head;
     int pend_count;
     bool ka_fail; /* keepalive request failed: force session-lost cleanup */
+    int ka_strikes; /* consecutive keepalive failures (3 -> session lost) */
 } host_t;
 
 /* One held chunk: tab attribution survives queue-full (the old single-slot
@@ -833,14 +834,17 @@ static void host_task(void *arg)
             last_ka = now;
             int rc = ssh_global_request(h->ses, "keepalive@openssh.com", NULL, 1);
             if (rc != SSH_OK) {
-                /* Path dead: flag session-lost cleanup at the TOP of the loop.
-                 * Disconnecting here would crash ssh_channel_free below
-                 * (send_eof into a half-torn-down session); the cleanup block
-                 * frees channels while the session is still intact, then
-                 * disconnects. */
-                ESP_LOGW(TAG, "h%d keepalive failed (%d): %s", h->host, rc,
-                         ssh_get_error(h->ses));
-                h->ka_fail = true;
+                /* One failure is not death: wg handshakes/crypto bursts can
+                 * stall a request transiently (idle sessions were dropped
+                 * every ~30 s). A truly dead path also trips the kernel
+                 * keepalive probes, which error the socket hard. */
+                if (++h->ka_strikes >= 3) {
+                    ESP_LOGW(TAG, "h%d keepalive failed x3 (%d): %s", h->host,
+                             rc, ssh_get_error(h->ses));
+                    h->ka_fail = true;
+                }
+            } else {
+                h->ka_strikes = 0;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(5));

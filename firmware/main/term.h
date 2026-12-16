@@ -21,6 +21,10 @@ void term_destroy(term_t *t);
 /* Feed VT stream bytes (call under the LVGL lock). */
 void term_feed(term_t *t, const uint8_t *data, int len);
 
+/* Blank the current screen + invalidate the widget (session re-attach: the
+ * relogged-in shell has no full-screen redraw to heal stale content). */
+void term_clear(term_t *t);
+
 /* Debug: dump terminal state (alt screen, cursor, non-blank cell counts). */
 void term_debug(term_t *t);
 

@@ -626,6 +626,17 @@ void term_feed(term_t *t, const uint8_t *data, int len)
     }
 }
 
+void term_clear(term_t *t)
+{
+    t->p_st = ST_GROUND;
+    t->p_pn = 0;
+    t->p_priv = false;
+    t->utf8_need = 0;
+    clear_screen(t);
+    /* full redraw once: the relogged-in shell has no full-screen repaint */
+    lv_obj_invalidate(t->obj);
+}
+
 static long g_term_draws = 0;
 
 void term_debug(term_t *t)
