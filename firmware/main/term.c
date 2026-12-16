@@ -873,7 +873,7 @@ static void proc_glyph(glyph_paint_t *p, int left, int top, uint16_t ch)
         int bits = ch & 0xff;
         static const uint8_t colx[8] = { 0, 0, 0, 1, 1, 1, 0, 1 };
         static const uint8_t rowy[8] = { 0, 1, 2, 0, 1, 2, 3, 3 };
-        int d = lh >= 12 ? 2 : 1;
+        int d = 1; /* 3x3 dots; d=2 (5x5) merged adjacent rows/cols into blocks */
         for (int b = 0; b < 8; b++) {
             if (bits & (1 << b)) {
                 int px = left + (colx[b] ? cw * 3 / 4 : cw / 4);
