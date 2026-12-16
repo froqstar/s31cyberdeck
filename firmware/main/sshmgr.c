@@ -75,6 +75,7 @@ typedef struct {
     uint8_t *pend; /* PEND_CAP * sizeof(pend_rec_t), PSRAM */
     int pend_head;
     int pend_count;
+    bool ka_fail; /* keepalive request failed: force session-lost cleanup */
 } host_t;
 
 /* One held chunk: tab attribution survives queue-full (the old single-slot
@@ -383,7 +384,11 @@ static chan_t *chan_free_slot(host_t *h)
 static void chan_release(host_t *h, chan_t *c)
 {
     if (c->ch) {
-        ssh_channel_send_eof(c->ch);
+        /* send_eof packs into the session buffer: unsafe once the session is
+         * disconnected (crash: ssh_buffer_add_data store fault). */
+        if (ssh_is_connected(h->ses)) {
+            ssh_channel_send_eof(c->ch);
+        }
         ssh_channel_free(c->ch);
         c->ch = NULL;
     }
@@ -664,18 +669,25 @@ static void host_task(void *arg)
         /* Session-lost check FIRST: a keepalive failure below disconnects the
          * session, and reading freed channel buffers next iteration was a
          * NULL deref crash (ssh_buffer_get_len, MTVAL=0x4). */
-        if (!ssh_is_connected(h->ses)) {
+        if (h->ka_fail || !ssh_is_connected(h->ses)) {
+            h->ka_fail = false;
             /* Session lost: keep the tabs, reconnect, then re-attach. */
             ESP_LOGW(TAG, "h%d session lost, reconnecting", h->host);
             for (int i = 0; i < MAX_CHANS; i++) {
                 if (h->chans[i].ch) {
-                    ssh_channel_free(h->chans[i].ch);
+                    /* free -> close -> send_eof: only safe while the session
+                     * lives; a dead session's channel structs die with it */
+                    if (ssh_is_connected(h->ses)) {
+                        ssh_channel_free(h->chans[i].ch);
+                    }
                     h->chans[i].ch = NULL;
                     h->chans[i].alive = false;
                 }
             }
             if (h->list_ch) {
-                ssh_channel_free(h->list_ch);
+                if (ssh_is_connected(h->ses)) {
+                    ssh_channel_free(h->list_ch);
+                }
                 h->list_ch = NULL;
                 h->listing = false;
             }
@@ -821,16 +833,15 @@ static void host_task(void *arg)
             last_ka = now;
             int rc = ssh_global_request(h->ses, "keepalive@openssh.com", NULL, 1);
             if (rc != SSH_OK) {
-                /* Path dead (kernel keepalive already errored the socket, or
-                 * the write failed): drop to the session-lost reconnect below.
-                 * A debug log here left the deck frozen for minutes. */
+                /* Path dead: flag session-lost cleanup at the TOP of the loop.
+                 * Disconnecting here would crash ssh_channel_free below
+                 * (send_eof into a half-torn-down session); the cleanup block
+                 * frees channels while the session is still intact, then
+                 * disconnects. */
                 ESP_LOGW(TAG, "h%d keepalive failed (%d): %s", h->host, rc,
                          ssh_get_error(h->ses));
-                ssh_disconnect(h->ses);
+                h->ka_fail = true;
             }
-        }
-        if (!ssh_is_connected(h->ses)) {
-            continue; /* falls into the session-lost block above on next pass */
         }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
