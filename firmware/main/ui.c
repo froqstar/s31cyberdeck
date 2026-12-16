@@ -63,8 +63,6 @@ extern const lv_font_t font_mdi_big;
 #define MDI_WIFI_4       0xF0928
 #define MDI_MINUS        0xF0374
 #define MDI_KEY          0xF0306
-#define MDI_BRIGHT_LOW   0xF00DE /* brightness-5 (dim) */
-#define MDI_BRIGHT_HIGH  0xF00DF /* brightness-6 (bright) */
 
 /* ---- state ---- */
 typedef struct {
@@ -1957,12 +1955,12 @@ static void build_ui(void)
     lv_obj_t *wifi_btn = mk_icon_btn_big(topbar, wifi_cp(), C_BTN, C_FG, wifi_open_cb, NULL, 4);
     lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
     /* backlight brightness: dim / bright buttons + percent label */
-    lv_obj_t *b_dn = mk_icon_btn_big(topbar, MDI_BRIGHT_LOW, C_BTN, C_FG, bright_down_cb, NULL, 4);
+    lv_obj_t *b_dn = mk_icon_btn_big(topbar, MDI_MINUS, C_BTN, C_FG, bright_down_cb, NULL, 4);
     lv_obj_set_style_bg_opa(b_dn, LV_OPA_TRANSP, 0);
     char bb[8];
     snprintf(bb, sizeof(bb), "%d%%", display_brightness_pct());
     bright_lbl = mk_label(topbar, bb);
-    lv_obj_t *b_up = mk_icon_btn_big(topbar, MDI_BRIGHT_HIGH, C_BTN, C_FG, bright_up_cb, NULL, 4);
+    lv_obj_t *b_up = mk_icon_btn_big(topbar, MDI_PLUS, C_BTN, C_FG, bright_up_cb, NULL, 4);
     lv_obj_set_style_bg_opa(b_up, LV_OPA_TRANSP, 0);
     /* keep the icon label for periodic refresh */
     wifi_icon_lbl = lv_obj_get_child(wifi_btn, 0);
