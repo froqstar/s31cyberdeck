@@ -37,6 +37,9 @@ extern const lv_font_t font_mdi_big;
 #define HOR 1024
 #define VER 600
 #define TOPBAR_H 32
+/* black strip between top bar and content (theme pad_row = 10 px; halved,
+ * the freed half went into the top bar height) */
+#define TB_GAP   5
 #define TB_ICON_DY 0 /* top-bar glyph nudge; set per panel calibration */
 #define TABBAR_H 40
 #define TAB_CAP 6 /* per pane; plus button hidden when reached */
@@ -57,10 +60,7 @@ extern const lv_font_t font_mdi_big;
 #define MDI_ARROW_LEFT   0xF004D
 #define MDI_ARROW_RIGHT  0xF0054
 #define MDI_VIEW_SPLIT_V 0xF0BCC
-#define MDI_WIFI_1       0xF091F
-#define MDI_WIFI_2       0xF0922
-#define MDI_WIFI_3       0xF0925
-#define MDI_WIFI_4       0xF0928
+
 #define MDI_MINUS        0xF0374
 #define MDI_KEY          0xF0306
 
@@ -85,7 +85,7 @@ static int next_tid = 1;
 static lv_obj_t *root, *topbar, *content;
 static lv_obj_t *pane[2], *termbox[2], *bar[2], *pane_line[2];
 static lv_group_t *grp;
-static lv_obj_t *ssid_lbl = NULL, *wifi_icon_lbl = NULL, *volt_lbl = NULL;
+static lv_obj_t *ssid_lbl = NULL, *wifi_lbl = NULL, *volt_lbl = NULL;
 static lv_obj_t *cpu_lbl = NULL;
 static lv_obj_t *bright_lbl = NULL;
 
@@ -173,7 +173,7 @@ static void term_grid(int p, int *cols, int *rows)
     int w = lv_obj_get_width(termbox[p]);
     *cols = w > 0 ? w / cw : (split_mode ? HOR / 2 : HOR) / cw;
     int h = lv_obj_get_height(termbox[p]);
-    *rows = h > 0 ? h / lh : (VER - TOPBAR_H - TABBAR_H - 3) / lh;
+    *rows = h > 0 ? h / lh : (VER - TOPBAR_H - TB_GAP - TABBAR_H - 3) / lh;
 }
 
 /* ---- widget helpers (flat: square corners, no shadows) ---- */
@@ -280,16 +280,16 @@ static lv_obj_t *make_panel(int w, int h)
     return p;
 }
 
-static uint32_t wifi_cp(void)
+/* WiFi strength percent: linear, -100 dBm → 0 %, -50 dBm → 100 %;
+ * INT_MIN when not connected. */
+static int wifi_pct(void)
 {
     int rssi = net_current_rssi();
     if (rssi == INT_MIN) {
-        return MDI_WIFI_1;
+        return INT_MIN;
     }
-    if (rssi >= -55) return MDI_WIFI_4;
-    if (rssi >= -65) return MDI_WIFI_3;
-    if (rssi >= -75) return MDI_WIFI_2;
-    return MDI_WIFI_1;
+    int pct = (rssi + 100) * 2;
+    return pct < 0 ? 0 : (pct > 100 ? 100 : pct);
 }
 
 /* ---- forward declarations ---- */
@@ -1827,7 +1827,7 @@ static void refresh_cpu(void)
     int ptotal = (int)heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
     int pused = ptotal > 0 ? (100 * (ptotal - pfree)) / ptotal : 0;
     char cb[24];
-    snprintf(cb, sizeof(cb), "%d/%d%% P%d%%", c0, c1, pused);
+    snprintf(cb, sizeof(cb), "CPU %d/%d%% RAM %d%%", c0, c1, pused);
     lv_label_set_text(cpu_lbl, cb);
 }
 
@@ -1849,10 +1849,15 @@ static void refresh_topbar(void)
         }
         lv_label_set_text(ssid_lbl, buf);
     }
-    if (wifi_icon_lbl) {
-        char txt[8];
-        utf8_of(wifi_cp(), txt);
-        lv_label_set_text(wifi_icon_lbl, txt);
+    if (wifi_lbl) {
+        char txt[12];
+        int pct = wifi_pct();
+        if (pct == INT_MIN) {
+            snprintf(txt, sizeof(txt), "WiFi --");
+        } else {
+            snprintf(txt, sizeof(txt), "WiFi %d%%", pct);
+        }
+        lv_label_set_text(wifi_lbl, txt);
     }
     if (volt_lbl) {
         char vb[16];
@@ -1918,24 +1923,26 @@ static void build_ui(void)
     root = lv_obj_create(lv_screen_active());
     lv_obj_set_size(root, HOR, VER);
     lv_obj_set_style_pad_all(root, 0, 0);
-    lv_obj_set_style_bg_color(root, C_BG, 0);
+    lv_obj_set_style_pad_row(root, TB_GAP, 0); /* theme injects 10; halved */
+    lv_obj_set_style_bg_color(root, C_TERM, 0); /* gap strip reads black */
     lv_obj_set_style_border_width(root, 0, 0);
     lv_obj_set_flex_flow(root, LV_FLEX_FLOW_COLUMN);
 
     topbar = lv_obj_create(root);
-    lv_obj_set_size(topbar, LV_PCT(100), TOPBAR_H);
+    lv_obj_set_size(topbar, LV_PCT(100), TOPBAR_H + TB_GAP); /* freed half of the old gap */
+    lv_obj_set_style_radius(topbar, 0, 0); /* theme card rounds the corners */
     lv_obj_set_style_pad_all(topbar, 0, 0);
     lv_obj_set_style_pad_hor(topbar, 4, 0);
-    lv_obj_set_style_bg_color(topbar, C_BG, 0);
+    lv_obj_set_style_bg_color(topbar, C_TERM, 0); /* plain black */
     lv_obj_set_style_border_width(topbar, 0, 0);
     lv_obj_set_flex_flow(topbar, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(topbar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
 
     lv_obj_t *tb_btns[3];
-    tb_btns[0] = mk_icon_btn_big(topbar, MDI_VIEW_SPLIT_V, C_BTN, C_FG, split_toggle_cb, NULL, 4);
-    tb_btns[1] = mk_icon_btn_big(topbar, MDI_ARROW_LEFT, C_BTN, C_FG, arrow_left_cb, NULL, 4);
-    tb_btns[2] = mk_icon_btn_big(topbar, MDI_ARROW_RIGHT, C_BTN, C_FG, arrow_right_cb, NULL, 4);
+    tb_btns[0] = mk_icon_btn_big(topbar, MDI_VIEW_SPLIT_V, C_TERM, C_FG, split_toggle_cb, NULL, 4);
+    tb_btns[1] = mk_icon_btn_big(topbar, MDI_ARROW_LEFT, C_TERM, C_FG, arrow_left_cb, NULL, 4);
+    tb_btns[2] = mk_icon_btn_big(topbar, MDI_ARROW_RIGHT, C_TERM, C_FG, arrow_right_cb, NULL, 4);
     /* flat: top-bar icon buttons have no background at all */
     for (int i = 0; i < 3; i++) {
         lv_obj_set_style_bg_opa(tb_btns[i], LV_OPA_TRANSP, 0);
@@ -1949,27 +1956,24 @@ static void build_ui(void)
     lv_obj_set_style_pad_all(spacer, 0, 0);
 
     cpu_lbl = mk_label(topbar, "--");
-    lv_obj_t *key_btn = mk_icon_btn_big(topbar, MDI_KEY, C_BTN, C_FG, sshkey_open_cb, NULL, 4);
-    lv_obj_set_style_bg_opa(key_btn, LV_OPA_TRANSP, 0);
-    ssid_lbl = mk_label(topbar, "--");
-    lv_obj_t *wifi_btn = mk_icon_btn_big(topbar, wifi_cp(), C_BTN, C_FG, wifi_open_cb, NULL, 4);
+    /* WiFi strength as "WiFiNN%" (was a glyph button), next to the
+     * CPU/PSRAM load label; the button still opens the WiFi picker */
+    lv_obj_t *wifi_btn = mk_btn(topbar, "WiFi --", C_TERM, C_FG, wifi_open_cb, NULL);
     lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
+    wifi_lbl = lv_obj_get_child(wifi_btn, 0);
+    ssid_lbl = mk_label(topbar, "--");
     /* backlight brightness: dim / bright buttons + percent label */
-    lv_obj_t *b_dn = mk_icon_btn_big(topbar, MDI_MINUS, C_BTN, C_FG, bright_down_cb, NULL, 4);
+    lv_obj_t *b_dn = mk_icon_btn_big(topbar, MDI_MINUS, C_TERM, C_FG, bright_down_cb, NULL, 4);
     lv_obj_set_style_bg_opa(b_dn, LV_OPA_TRANSP, 0);
     char bb[8];
     snprintf(bb, sizeof(bb), "%d%%", display_brightness_pct());
     bright_lbl = mk_label(topbar, bb);
-    lv_obj_t *b_up = mk_icon_btn_big(topbar, MDI_PLUS, C_BTN, C_FG, bright_up_cb, NULL, 4);
+    lv_obj_t *b_up = mk_icon_btn_big(topbar, MDI_PLUS, C_TERM, C_FG, bright_up_cb, NULL, 4);
     lv_obj_set_style_bg_opa(b_up, LV_OPA_TRANSP, 0);
-    /* keep the icon label for periodic refresh */
-    wifi_icon_lbl = lv_obj_get_child(wifi_btn, 0);
     /* nudge the top-bar glyphs down (they render ~2px high on the panel) */
     for (int i = 0; i < 3; i++) {
         lv_obj_align(lv_obj_get_child(tb_btns[i], 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     }
-    lv_obj_align(lv_obj_get_child(key_btn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
-    lv_obj_align(lv_obj_get_child(wifi_btn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     lv_obj_align(lv_obj_get_child(b_dn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     lv_obj_align(lv_obj_get_child(b_up, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     int mv = net_battery_mv();
@@ -1980,6 +1984,10 @@ static void build_ui(void)
         snprintf(vb, sizeof(vb), "--");
     }
     volt_lbl = mk_label(topbar, vb);
+    /* ssh key icon: right end of the bar */
+    lv_obj_t *key_btn = mk_icon_btn_big(topbar, MDI_KEY, C_TERM, C_FG, sshkey_open_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(key_btn, LV_OPA_TRANSP, 0);
+    lv_obj_align(lv_obj_get_child(key_btn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
 
     content = lv_obj_create(root);
     lv_obj_set_size(content, LV_PCT(100), LV_PCT(100));
@@ -1988,9 +1996,9 @@ static void build_ui(void)
     lv_obj_set_style_pad_all(content, 0, 0);
     lv_obj_set_style_border_width(content, 0, 0);
     lv_obj_set_style_bg_color(content, C_BG, 0);
-    /* explicit half-width divider between the split panes (was ~11px of
-     * emergent slack from LV_PCT(100) panes in a flex row) */
-    lv_obj_set_style_pad_column(content, 6, 0); /* flex-row gap */
+    /* no divider between split panes: panes touch (theme injects pad_col,
+     * so reset it explicitly) */
+    lv_obj_set_style_pad_column(content, 0, 0);
 
     for (int i = 0; i < 2; i++) {
         pane[i] = lv_obj_create(content);
