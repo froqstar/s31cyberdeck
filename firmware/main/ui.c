@@ -46,7 +46,7 @@ extern const lv_font_t font_mdi_big;
 #define C_BG     lv_color_hex(0x24262a)
 #define C_PANEL  lv_color_hex(0x2e3238)
 #define C_BTN    lv_color_hex(0x3a4046)
-#define C_TERM   lv_color_hex(0x101214)
+#define C_TERM   lv_color_hex(0x000000)
 #define C_FG     lv_color_hex(0xffffff)
 #define C_ACCENT lv_color_hex(0x39ff14)
 #define C_ON_ACC lv_color_hex(0x0c140a)
@@ -156,18 +156,19 @@ static lv_font_t *term_font(int p)
 
 static void term_grid(int p, int *cols, int *rows)
 {
-    /* Rows from the ACTUAL termbox height — constant arithmetic (VER - bars)
-     * drifted from the real flex layout (content came out 557, not 568) and
-     * overshot: the last line hid behind the tab bar. Height is
-     * split-independent, so measuring is safe even mid-toggle. Width stays
-     * constant-based: pane width only changes on the split toggle, whose
-     * relayout has not run yet at this point. */
+    /* Measure BOTH dimensions from the ACTUAL widget: the constant arithmetic
+     * (HOR/2, VER - bars) drifts from the real flex layout — content came out
+     * 557 not 568 (rows hid behind the tab bar) and 507 not 512 (the last
+     * column clipped: hermes' box right border cut off). Force layout first
+     * so mid-toggle relayout is measured, not guessed. */
     const lv_font_t *f = term_font(p);
     lv_font_glyph_dsc_t d;
     lv_font_get_glyph_dsc(f, &d, 'M', 'M');
     int cw = d.adv_w > 0 ? d.adv_w : 8;
     int lh = lv_font_get_line_height(f);
-    *cols = (split_mode ? HOR / 2 : HOR) / cw;
+    lv_obj_update_layout(termbox[p]);
+    int w = lv_obj_get_width(termbox[p]);
+    *cols = w > 0 ? w / cw : (split_mode ? HOR / 2 : HOR) / cw;
     int h = lv_obj_get_height(termbox[p]);
     *rows = h > 0 ? h / lh : (VER - TOPBAR_H - TABBAR_H - 3) / lh;
 }
@@ -1412,6 +1413,11 @@ static void lock_open(void)
 
 void ui_lock_show(void)
 {
+#if CONFIG_CYBERDECK_PERF
+    /* Perf autotest builds run unattended — never show the lock screen so
+     * the autotest gate (!ui_lock_active()) passes without a password. */
+    return;
+#endif
     if (!lvgl_display_lock(300)) {
         return;
     }
@@ -1844,10 +1850,15 @@ static void build_ui(void)
     lv_obj_set_style_pad_all(content, 0, 0);
     lv_obj_set_style_border_width(content, 0, 0);
     lv_obj_set_style_bg_color(content, C_BG, 0);
+    /* explicit half-width divider between the split panes (was ~11px of
+     * emergent slack from LV_PCT(100) panes in a flex row) */
+    lv_obj_set_style_pad_column(content, 6, 0); /* flex-row gap */
 
     for (int i = 0; i < 2; i++) {
         pane[i] = lv_obj_create(content);
-        lv_obj_set_size(pane[i], LV_PCT(100), LV_PCT(100));
+        /* grow-only width: equal split minus the gap; LV_PCT(100) here made
+         * both panes overflow and the shrink math left an odd 11px band */
+        lv_obj_set_size(pane[i], 0, LV_PCT(100));
         lv_obj_set_flex_grow(pane[i], 1);
         lv_obj_set_flex_flow(pane[i], LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_all(pane[i], 0, 0);
@@ -1862,6 +1873,8 @@ static void build_ui(void)
         lv_obj_set_style_bg_color(termbox[i], C_TERM, 0);
         lv_obj_set_style_border_width(termbox[i], 0, 0);
         lv_obj_set_style_pad_all(termbox[i], 0, 0);
+        lv_obj_set_style_radius(termbox[i], 0, 0); /* theme card radius rounds
+                                                    * the terminal's corners */
 
         /* bottom strip: fixed 3+TABBAR_H so flex slack can't open a gap */
         lv_obj_t *bottom = lv_obj_create(pane[i]);
