@@ -1743,11 +1743,21 @@ static void sshkey_open_cb(lv_event_t *e)
 /* Per-core CPU load %: FreeRTOS run-time stats (CONFIG_FREERTOS_
  * GENERATE_RUN_TIME_STATS, esp_timer clock => runtime in us).
  * vTaskGetRunTimeStats resets ALL counters per call — ui_task is the only
- * consumer, on a 1 s cadence, so each call sees one 1 s window:
- * busy% = 100 - idle_us / 10000 (1 s = 1e6 us per core). */
+ * consumer. The lock can fail under load, stretching windows past 1 s:
+ * measure the REAL window and normalize (busy% = 100 - idle*100/window),
+ * not assume exactly 1e6 us per call. */
 static void cpu_core_pct(int *c0, int *c1)
 {
     static char buf[2048];
+    static int64_t win_start;
+    static bool win_init;
+    int64_t now = esp_timer_get_time();
+    int64_t win = win_init ? now - win_start : 1000000LL;
+    win_start = now;
+    win_init = true;
+    if (win < 1000) {
+        win = 1000;
+    }
     vTaskGetRunTimeStats(buf);
     unsigned long long idle0 = 0, idle1 = 0;
     for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
@@ -1765,8 +1775,8 @@ static void cpu_core_pct(int *c0, int *c1)
             idle1 = rt;
         }
     }
-    int b0 = (int)(100ULL - idle0 / 10000ULL);
-    int b1 = (int)(100ULL - idle1 / 10000ULL);
+    int b0 = (int)(100 - (long long)(idle0 * 100 / (unsigned long long)win));
+    int b1 = (int)(100 - (long long)(idle1 * 100 / (unsigned long long)win));
     *c0 = b0 < 0 ? 0 : (b0 > 100 ? 100 : b0);
     *c1 = b1 < 0 ? 0 : (b1 > 100 ? 100 : b1);
 }
