@@ -1740,16 +1740,16 @@ static void sshkey_open_cb(lv_event_t *e)
 
 /* ---- top bar refresh ---- */
 
-/* CPU load %: FreeRTOS per-task run-time stats (CONFIG_FREERTOS_
- * GENERATE_RUN_TIME_STATS). vTaskGetRunTimeStats resets counters per call,
- * so each refresh_topbar pass sees exactly one 5 s window. Load from the
- * raw runtime values (the % column is normalized oddly in v11):
- * load = 100 * busy / (busy + idle), both cores combined. */
-static int cpu_load_pct(void)
+/* Per-core CPU load %: FreeRTOS run-time stats (CONFIG_FREERTOS_
+ * GENERATE_RUN_TIME_STATS, esp_timer clock => runtime in us).
+ * vTaskGetRunTimeStats resets ALL counters per call — ui_task is the only
+ * consumer, on a 1 s cadence, so each call sees one 1 s window:
+ * busy% = 100 - idle_us / 10000 (1 s = 1e6 us per core). */
+static void cpu_core_pct(int *c0, int *c1)
 {
     static char buf[2048];
     vTaskGetRunTimeStats(buf);
-    unsigned long long idle = 0, total = 0;
+    unsigned long long idle0 = 0, idle1 = 0;
     for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
         /* "name\truntime\t\tpct" */
         char *name = line;
@@ -1759,31 +1759,33 @@ static int cpu_load_pct(void)
         }
         *tab = '\0';
         unsigned long long rt = strtoull(tab + 1, NULL, 10);
-        total += rt;
-        if (strncmp(name, "IDLE", 4) == 0) {
-            idle += rt;
+        if (strncmp(name, "IDLE0", 5) == 0) {
+            idle0 = rt;
+        } else if (strncmp(name, "IDLE1", 5) == 0) {
+            idle1 = rt;
         }
     }
-    if (total == 0) {
-        return 0;
+    int b0 = (int)(100ULL - idle0 / 10000ULL);
+    int b1 = (int)(100ULL - idle1 / 10000ULL);
+    *c0 = b0 < 0 ? 0 : (b0 > 100 ? 100 : b0);
+    *c1 = b1 < 0 ? 0 : (b1 > 100 ? 100 : b1);
+}
+
+/* Called every 1 s from ui_task (own branch, not the 5 s top-bar pass). */
+static void refresh_cpu(void)
+{
+    if (!cpu_lbl) {
+        return;
     }
-    int load = (int)(100 * (total - idle) / total);
-    if (load < 0) {
-        load = 0;
-    }
-    if (load > 100) {
-        load = 100;
-    }
-    return load;
+    int c0, c1;
+    cpu_core_pct(&c0, &c1);
+    char cb[16];
+    snprintf(cb, sizeof(cb), "%d/%d%%", c0, c1);
+    lv_label_set_text(cpu_lbl, cb);
 }
 
 static void refresh_topbar(void)
 {
-    if (cpu_lbl) {
-        char cb[12];
-        snprintf(cb, sizeof(cb), "%d%%", cpu_load_pct());
-        lv_label_set_text(cpu_lbl, cb);
-    }
     if (ssid_lbl) {
         const char *ssid = net_current_ssid();
         char buf[56]; /* ssid(32) + '/' + ip(15) + NUL */
@@ -2073,6 +2075,7 @@ static void ui_task(void *arg)
     /* sshm_ev_t is ~4 KB: keep it off the 8 KB task stack (single consumer). */
     static sshm_ev_t ev;
     int64_t last_topbar = 0;
+    int64_t last_cpu = 0;
     int64_t last_wifi = 0;
     int64_t last_prov = 0;
 #if CONFIG_CYBERDECK_PERF
@@ -2096,6 +2099,13 @@ static void ui_task(void *arg)
             lvgl_display_unlock();
         }
         int64_t now = esp_timer_get_time();
+        if (now - last_cpu > 1000000LL) {
+            last_cpu = now;
+            if (lvgl_display_lock(100)) {
+                refresh_cpu();
+                lvgl_display_unlock();
+            }
+        }
         if (now - last_topbar > 5000000LL) {
             last_topbar = now;
             if (lvgl_display_lock(100)) {

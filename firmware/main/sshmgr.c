@@ -672,6 +672,7 @@ static void host_task(void *arg)
          * NULL deref crash (ssh_buffer_get_len, MTVAL=0x4). */
         if (h->ka_fail || !ssh_is_connected(h->ses)) {
             h->ka_fail = false;
+            h->ka_strikes = 0;
             /* Session lost: keep the tabs, reconnect, then re-attach. */
             ESP_LOGW(TAG, "h%d session lost, reconnecting", h->host);
             for (int i = 0; i < MAX_CHANS; i++) {
@@ -832,14 +833,18 @@ static void host_task(void *arg)
         int64_t now = esp_timer_get_time();
         if (now - last_ka > KEEPALIVE_US) {
             last_ka = now;
-            int rc = ssh_global_request(h->ses, "keepalive@openssh.com", NULL, 1);
+            /* reply=0 (fire-and-forget): reply=1 BLOCKS waiting for the
+             * server's response packet — an idle path has none, so the
+             * request timed out (-1) and killed perfectly healthy sessions
+             * every 30 s ("drops when empty"). rc<0 now means the send
+             * itself failed: a true path death. */
+            int rc = ssh_global_request(h->ses, "keepalive@openssh.com", NULL, 0);
             if (rc != SSH_OK) {
-                /* One failure is not death: wg handshakes/crypto bursts can
-                 * stall a request transiently (idle sessions were dropped
-                 * every ~30 s). A truly dead path also trips the kernel
-                 * keepalive probes, which error the socket hard. */
+                /* Three strikes before declaring death: a truly dead path
+                 * also trips the kernel keepalive probes (hard socket
+                 * error -> ssh_is_connected false) well before that. */
                 if (++h->ka_strikes >= 3) {
-                    ESP_LOGW(TAG, "h%d keepalive failed x3 (%d): %s", h->host,
+                    ESP_LOGW(TAG, "h%d keepalive send failed x3 (%d): %s", h->host,
                              rc, ssh_get_error(h->ses));
                     h->ka_fail = true;
                 }

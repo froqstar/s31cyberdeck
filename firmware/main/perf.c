@@ -91,27 +91,8 @@ static void stats_task(void *arg)
                  (long long)(dn / 5),
                  (long long)cc[PERF_C_RECT], (long long)cc[PERF_C_LABEL],
                  (long long)cc[PERF_C_PROC], (long long)cc[PERF_C_RUN]);
-        /* Per-task CPU (one 5 s window; counters reset per call). Log the
-         * hogs: where the 100% actually goes. */
-        {
-            static char rtbuf[2048];
-            rtbuf[0] = '\0';
-            vTaskGetRunTimeStats(rtbuf);
-            ESP_LOGW(TAG, "TASKCPU raw len=%u [%s]", (unsigned)strlen(rtbuf), rtbuf);
-            for (char *line = strtok(rtbuf, "\r\n"); line;
-                 line = strtok(NULL, "\r\n")) {
-                char *tab = strchr(line, '\t');
-                if (!tab) {
-                    continue;
-                }
-                *tab = '\0';
-                char *pct_s = strrchr(line, '\t');
-                int pct = pct_s ? atoi(pct_s + 1) : 0;
-                if (pct >= 2 && strncmp(line, "IDLE", 4) != 0) {
-                    ESP_LOGI(TAG, "TASKCPU %s %d%%", line, pct);
-                }
-            }
-        }
+        /* NOTE: no vTaskGetRunTimeStats here — it resets ALL task counters,
+         * and ui_task owns the 1 s per-core window (cpu_lbl in the top bar). */
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
