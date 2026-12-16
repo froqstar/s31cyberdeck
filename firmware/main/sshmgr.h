@@ -61,7 +61,8 @@ bool sshm_next_event(sshm_ev_t *ev, int timeout_ms);
 
 /* Queue per-host commands. All safe to call from any task. */
 void sshm_list_sessions(int host);
-bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows);
+bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows,
+                   bool tmux);
 void sshm_close_tab(int host, int tab);
 void sshm_send_input(int host, int tab, const uint8_t *data, int len);
 void sshm_resize_tab(int host, int tab, int cols, int rows);

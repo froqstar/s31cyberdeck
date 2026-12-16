@@ -26,7 +26,7 @@ static const char *TAG = "sshmgr";
 #define MAX_HOSTS SSHM_MAX_HOSTS
 #define MAX_CHANS 12
 #define CMD_QUEUE_LEN 8
-#define EV_QUEUE_LEN 32
+#define EV_QUEUE_LEN 256 /* ~1 MB PSRAM: burst headroom (scrollback ring freed) */
 /* libssh known_hosts lookup stacks two 8 KB line buffers (lookup entry_buf +
  * read_entries line, MAX_LINE_SIZE) plus 1 KB err msgs on top of the
  * connect/kex frames — 12 KB overflowed (stack protection fault / TLSF
@@ -46,6 +46,7 @@ typedef struct {
     ssh_channel ch;
     bool alive;  /* ch != NULL */
     bool wanted; /* UI wants this tab; survives a session loss for re-attach */
+    bool tmux;   /* false = plain ssh shell (re-attach must not run tmux) */
     char sess[SSHM_SESS_LEN];
     int cols, rows;
 } chan_t;
@@ -66,6 +67,11 @@ typedef struct {
                       * not wedge the dropdown forever — no EOF arrives) */
     char *list_acc;
     int list_acc_len;
+    /* held terminal data when the event queue was full (backpressure):
+     * flushed before the next channel read, never dropped */
+    uint8_t *pending;
+    int pending_len;
+    int pending_tab;
 } host_t;
 
 static host_t s_hosts[MAX_HOSTS];
@@ -81,6 +87,7 @@ static int s_host_n;
 typedef struct {
     enum { CMD_LIST, CMD_OPEN, CMD_CLOSE, CMD_INPUT, CMD_RESIZE } op;
     int tab;
+    bool tmux; /* CMD_OPEN: false = plain shell channel */
     char session[SSHM_SESS_LEN];
     int cols, rows;
     uint8_t data[SSHM_DATA_MAX];
@@ -259,6 +266,59 @@ static int chan_open_tmux(host_t *h, int tab, const char *session, int cols,
     }
     *out = ch;
     return 0;
+}
+
+/* Plain ssh shell (no tmux): pty + request_shell.
+ * Explicit cooked-mode terminal modes: ssh_channel_request_pty_size() encodes
+ * the modes of the LOCAL tty — on the deck there is none, so the remote pty
+ * came up raw+no-echo (typed input invisible until Enter). */
+static int chan_open_shell(host_t *h, int cols, int rows, ssh_channel *out)
+{
+    /* SSH pty-req mode list: opcode + 4-byte BE value, 0 = end */
+    static const unsigned char modes[] = {
+        38, 0, 0, 0, 1,   /* IXON */
+        50, 0, 0, 0, 1,   /* ISIG */
+        51, 0, 0, 0, 1,   /* ICANON */
+        53, 0, 0, 0, 1,   /* ECHO */
+        54, 0, 0, 0, 1,   /* ECHOE */
+        55, 0, 0, 0, 1,   /* ECHOK */
+        56, 0, 0, 0, 1,   /* ECHONL */
+        59, 0, 0, 0, 1,   /* IEXTEN */
+        70, 0, 0, 0, 1,   /* OPOST */
+        72, 0, 0, 0, 1,   /* ONLCR */
+        0,
+    };
+    ssh_channel ch = ssh_channel_new(h->ses);
+    if (ch == NULL) {
+        return -1;
+    }
+    if (ssh_channel_open_session(ch) != SSH_OK) {
+        ssh_channel_free(ch);
+        return -1;
+    }
+    if (ssh_channel_request_pty_size_modes(ch, "xterm-256color", cols, rows,
+                                           modes, sizeof(modes) - 1) != SSH_OK) {
+        ssh_channel_send_eof(ch);
+        ssh_channel_free(ch);
+        return -1;
+    }
+    if (ssh_channel_request_shell(ch) != SSH_OK) {
+        ssh_channel_send_eof(ch);
+        ssh_channel_free(ch);
+        return -1;
+    }
+    *out = ch;
+    return 0;
+}
+
+/* Open per mode: tmux session (attach-or-create) or plain shell. */
+static int chan_open_any(host_t *h, const char *sess, bool tmux, int cols,
+                         int rows, ssh_channel *out)
+{
+    if (tmux) {
+        return chan_open_tmux(h, 0, sess, cols, rows, out);
+    }
+    return chan_open_shell(h, cols, rows, out);
 }
 
 /* Live channel for a tab (input/resize target). */
@@ -447,7 +507,7 @@ static void handle_cmd(host_t *h, cmd_t *cmd)
         return;
     }
     case CMD_OPEN: {
-        if (!session_name_ok(cmd->session)) {
+        if (cmd->tmux && !session_name_ok(cmd->session)) {
             ev.type = SSHM_FAILED;
             ev.err = -6;
             post_ev(&ev);
@@ -465,11 +525,12 @@ static void handle_cmd(host_t *h, cmd_t *cmd)
         }
         slot->wanted = true;
         slot->tab = cmd->tab;
+        slot->tmux = cmd->tmux;
         memcpy(slot->sess, cmd->session, strlen(cmd->session) + 1);
         slot->cols = cmd->cols;
         slot->rows = cmd->rows;
         ssh_channel ch = NULL;
-        if (chan_open_tmux(h, cmd->tab, cmd->session, cmd->cols, cmd->rows, &ch) != 0) {
+        if (chan_open_any(h, cmd->session, cmd->tmux, cmd->cols, cmd->rows, &ch) != 0) {
             slot->wanted = false;
             recount_refcount(h);
             ev.type = SSHM_FAILED;
@@ -575,6 +636,24 @@ static void host_task(void *arg)
         }
         service_listing(h);
 
+        /* Flush data held from a previous full-queue tick first (the queue
+         * drains one event per ui_task iteration; hold beats drop for a
+         * sequential stream tmux cannot self-heal). */
+        while (h->pending_len > 0) {
+            sshm_ev_t pev = {0};
+            pev.type = SSHM_DATA;
+            pev.host = h->host;
+            pev.tab = h->pending_tab;
+            pev.data_len = h->pending_len;
+            memcpy(pev.data, h->pending, (size_t)h->pending_len);
+            if (xQueueSend(s_evq, &pev, 0) != pdTRUE) {
+                break; /* still full: stop reading, backpressure */
+            }
+            memmove(h->pending, h->pending + h->pending_len,
+                    (size_t)(SSHM_DATA_MAX - h->pending_len));
+            h->pending_len = 0;
+        }
+
         for (int i = 0; i < MAX_CHANS; i++) {
             chan_t *c = &h->chans[i];
             if (!c->alive) {
@@ -586,13 +665,30 @@ static void host_task(void *arg)
             for (int r = 0; r < 8; r++) {
                 int n = ssh_channel_read_timeout(c->ch, buf, SSHM_DATA_MAX, 0, 10);
                 if (n > 0) {
-                    ev->type = SSHM_DATA;
-                    ev->host = h->host;
-                    ev->tab = c->tab;
-                    ev->data_len = n;
-                    memcpy(ev->data, buf, n);
-                    post_ev(ev);
                     h->last_activity = esp_timer_get_time();
+                    sshm_ev_t pev = {0};
+                    pev.type = SSHM_DATA;
+                    pev.host = h->host;
+                    pev.tab = c->tab;
+                    pev.data_len = n;
+                    memcpy(pev.data, buf, (size_t)n);
+                    if (xQueueSend(s_evq, &pev, 0) != pdTRUE) {
+                        if (h->pending_len + n <= SSHM_DATA_MAX) {
+                            memcpy(h->pending + h->pending_len, buf, (size_t)n);
+                            h->pending_len += n;
+                            h->pending_tab = c->tab;
+                        } else {
+                            /* pending full too: block until the queue drains
+                             * (libssh buffers behind us) — never drop: a lost
+                             * chunk garbles btop until its next redraw */
+                            if (xQueueSend(s_evq, &pev,
+                                           pdMS_TO_TICKS(500)) != pdTRUE) {
+                                ESP_LOGW(TAG, "h%d data ev dropped (%d bytes)",
+                                         h->host, n);
+                            }
+                        }
+                        break;
+                    }
                     continue;
                 } else if (n == SSH_ERROR) {
                     ESP_LOGW(TAG, "h%d chan %d read error: %s", h->host, c->tab,
@@ -667,7 +763,7 @@ static void host_task(void *arg)
                     continue;
                 }
                 ssh_channel ch = NULL;
-                if (chan_open_tmux(h, c->tab, c->sess, c->cols, c->rows, &ch) != 0) {
+                if (chan_open_any(h, c->sess, c->tmux, c->cols, c->rows, &ch) != 0) {
                     c->wanted = false;
                     recount_refcount(h);
                     ev->type = SSHM_FAILED;
@@ -799,6 +895,7 @@ void sshm_init(void)
             s_hosts[i].cmdq = xQueueCreate(CMD_QUEUE_LEN, sizeof(cmd_t));
         }
         s_hosts[i].list_acc = heap_caps_malloc(SSHM_DATA_MAX, MALLOC_CAP_SPIRAM);
+        s_hosts[i].pending = heap_caps_malloc(SSHM_DATA_MAX, MALLOC_CAP_SPIRAM);
     }
     sshkey_load(); /* on-device SSH identity (NVS); generated on first use */
 }
@@ -834,7 +931,8 @@ void sshm_list_sessions(int host)
     free(cmd);
 }
 
-bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows)
+bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows,
+                   bool tmux)
 {
     host_t *h = host_by_idx(host);
     if (!h) {
@@ -847,6 +945,7 @@ bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows)
     }
     cmd->op = CMD_OPEN;
     cmd->tab = tab;
+    cmd->tmux = tmux;
     cmd->cols = cols;
     cmd->rows = rows;
     size_t sl = session ? strlen(session) : 0;
