@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -1741,25 +1742,24 @@ static void sshkey_open_cb(lv_event_t *e)
 /* ---- top bar refresh ---- */
 
 /* Per-core CPU load %: FreeRTOS run-time stats (CONFIG_FREERTOS_
- * GENERATE_RUN_TIME_STATS, esp_timer clock => runtime in us).
- * vTaskGetRunTimeStats resets ALL counters per call — ui_task is the only
- * consumer. The lock can fail under load, stretching windows past 1 s:
- * measure the REAL window and normalize (busy% = 100 - idle*100/window),
- * not assume exactly 1e6 us per call. */
+ * GENERATE_RUN_TIME_STATS, esp_timer clock => runtime in us). IDF's counters
+ * are CUMULATIVE since boot (vTaskGetRunTimeStats never resets them — the
+ * % column is share-of-uptime), so load = 100 - idle DELTA * 100 / window.
+ * The lock can fail under load, stretching windows: measure the real one. */
 static void cpu_core_pct(int *c0, int *c1)
 {
     static char buf[2048];
     static int64_t win_start;
-    static bool win_init;
+    static unsigned long long prev_idle0, prev_idle1;
+    static bool base_init;
     int64_t now = esp_timer_get_time();
-    int64_t win = win_init ? now - win_start : 1000000LL;
+    int64_t win = base_init ? now - win_start : 1000000LL;
+    unsigned long long idle0 = 0, idle1 = 0;
     win_start = now;
-    win_init = true;
     if (win < 1000) {
         win = 1000;
     }
     vTaskGetRunTimeStats(buf);
-    unsigned long long idle0 = 0, idle1 = 0;
     for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
         /* "name\truntime\t\tpct" */
         char *name = line;
@@ -1775,8 +1775,20 @@ static void cpu_core_pct(int *c0, int *c1)
             idle1 = rt;
         }
     }
-    int b0 = (int)(100 - (long long)(idle0 * 100 / (unsigned long long)win));
-    int b1 = (int)(100 - (long long)(idle1 * 100 / (unsigned long long)win));
+    if (!base_init) { /* first call: baseline only */
+        base_init = true;
+        prev_idle0 = idle0;
+        prev_idle1 = idle1;
+        *c0 = 0;
+        *c1 = 0;
+        return;
+    }
+    int b0 = (int)(100 - (long long)((idle0 - prev_idle0) * 100 /
+                                     (unsigned long long)win));
+    int b1 = (int)(100 - (long long)((idle1 - prev_idle1) * 100 /
+                                     (unsigned long long)win));
+    prev_idle0 = idle0;
+    prev_idle1 = idle1;
     *c0 = b0 < 0 ? 0 : (b0 > 100 ? 100 : b0);
     *c1 = b1 < 0 ? 0 : (b1 > 100 ? 100 : b1);
 }
@@ -1789,8 +1801,11 @@ static void refresh_cpu(void)
     }
     int c0, c1;
     cpu_core_pct(&c0, &c1);
-    char cb[16];
-    snprintf(cb, sizeof(cb), "%d/%d%%", c0, c1);
+    int pfree = (int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    int ptotal = (int)heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    int pused = ptotal > 0 ? (100 * (ptotal - pfree)) / ptotal : 0;
+    char cb[24];
+    snprintf(cb, sizeof(cb), "%d/%d%% P%d%%", c0, c1, pused);
     lv_label_set_text(cpu_lbl, cb);
 }
 
