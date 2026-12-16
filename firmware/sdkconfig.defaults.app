@@ -46,3 +46,5 @@ CONFIG_LV_USE_FONT_COMPRESSED=y
 # LVGL SW ASM: measured SLOWER (~145 ms/draw vs ~100 with plain C blends),
 # off by default.
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+# Per-task run-time stats: top-bar CPU load (idle-task share). esp_timer clock.
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y

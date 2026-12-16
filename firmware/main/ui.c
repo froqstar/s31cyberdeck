@@ -85,6 +85,7 @@ static lv_obj_t *root, *topbar, *content;
 static lv_obj_t *pane[2], *termbox[2], *bar[2], *pane_line[2];
 static lv_group_t *grp;
 static lv_obj_t *ssid_lbl = NULL, *wifi_icon_lbl = NULL, *volt_lbl = NULL;
+static lv_obj_t *cpu_lbl = NULL;
 
 /* dropdown state */
 typedef enum { DD_HOSTS, DD_AWAIT, DD_SESS } dd_state_t;
@@ -1739,8 +1740,48 @@ static void sshkey_open_cb(lv_event_t *e)
 
 /* ---- top bar refresh ---- */
 
+/* CPU load %: FreeRTOS per-task run-time stats (CONFIG_FREERTOS_
+ * GENERATE_RUN_TIME_STATS). vTaskGetRunTimeStats resets counters per call,
+ * so each refresh_topbar pass sees exactly one 5 s window. Load =
+ * 100 - sum of idle-task shares. */
+static int cpu_load_pct(void)
+{
+    static char buf[2048];
+    vTaskGetRunTimeStats(buf);
+    int idle = 0;
+    for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+        /* "name\tstate\tpriority\truntime\t%" */
+        char *name = line;
+        char *tab = strchr(line, '\t');
+        if (!tab) {
+            continue;
+        }
+        *tab = '\0';
+        char *pct_s = strrchr(line, '\t');
+        if (!pct_s) {
+            continue;
+        }
+        if (strncmp(name, "IDLE", 4) == 0) {
+            idle += atoi(pct_s + 1);
+        }
+    }
+    int load = 100 - idle;
+    if (load < 0) {
+        load = 0;
+    }
+    if (load > 100) {
+        load = 100;
+    }
+    return load;
+}
+
 static void refresh_topbar(void)
 {
+    if (cpu_lbl) {
+        char cb[12];
+        snprintf(cb, sizeof(cb), "%d%%", cpu_load_pct());
+        lv_label_set_text(cpu_lbl, cb);
+    }
     if (ssid_lbl) {
         const char *ssid = net_current_ssid();
         char buf[56]; /* ssid(32) + '/' + ip(15) + NUL */
@@ -1856,6 +1897,7 @@ static void build_ui(void)
     lv_obj_set_style_border_width(spacer, 0, 0);
     lv_obj_set_style_pad_all(spacer, 0, 0);
 
+    cpu_lbl = mk_label(topbar, "--");
     lv_obj_t *key_btn = mk_icon_btn_big(topbar, MDI_KEY, C_BTN, C_FG, sshkey_open_cb, NULL, 4);
     lv_obj_set_style_bg_opa(key_btn, LV_OPA_TRANSP, 0);
     ssid_lbl = mk_label(topbar, "--");
