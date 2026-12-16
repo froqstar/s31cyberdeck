@@ -55,6 +55,9 @@ struct term_s {
     int sb_off;  /* view offset: lines scrolled up from the live bottom */
     bool alt;
     int cx, cy;
+    bool wrap_pending; /* wrote to last col: wrap+scroll deferred until the
+                        * next char; cancelled by CR/cursor moves (\r after a
+                        * full-width line must NOT scroll, real-term semantics) */
     int saved_cx, saved_cy;
     int top, bottom; /* scroll region, inclusive row indices */
     lv_color_t pen_fg, pen_bg, fg_def, bg_def;
@@ -81,7 +84,7 @@ static lv_color_t term_fg_def(void)
 }
 static lv_color_t term_bg_def(void)
 {
-    return lv_color_hex(0x101214);
+    return lv_color_hex(0x000000);
 }
 
 /* ---------- color conversion ---------- */
@@ -236,10 +239,38 @@ static void scroll_down(term_t *t, int top, int bottom, int n)
     }
 }
 
+/* Codepoints the pixel font lacks, remapped to close ASCII stand-ins.
+ * Hermes prompts use ❯/›/▸ arrows and ·/⋅ mid-dots; render as > and -. */
+static uint16_t glyph_sub(uint32_t ch)
+{
+    switch (ch) {
+        case 0x276f: /* ❯ */
+        case 0x203a: /* › */
+        case 0x25b8: /* ▸ */
+            return '>';
+        case 0x00b7: /* · */
+        case 0x22c5: /* ⋅ */
+            return '-';
+        case 0x2624: /* ☤ rod of Aesculap */
+        case 0x2695: /* ⚕ staff of Aesculap */
+            return '+';
+        case 0x23f1: /* ⏱ stopwatch */
+        case 0x23f2: /* ⏲ stopwatch (hermes footer) */
+        case 0x25f7: /* ◷ quarter circle */
+        case 0x25d0 ... 0x25d5:   /* ◔◕◖◗◘◙ circle quadrants */
+        case 0x1f550 ... 0x1f567: /* 🕐..🕧 clock faces */
+            return 'o';
+        default:
+            return ch;
+    }
+}
+
 static void put_char(term_t *t, uint16_t ch)
 {
+    ch = glyph_sub(ch);
     cell_t *s = screen(t);
-    if (t->cx >= t->cols) { /* wrap */
+    if (t->wrap_pending) { /* deferred wrap from the previous last-col char */
+        t->wrap_pending = false;
         t->cx = 0;
         t->cy++;
         if (t->cy > t->bottom) {
@@ -251,10 +282,12 @@ static void put_char(term_t *t, uint16_t ch)
     s[t->cy * t->cols + t->cx] =
         (cell_t){.ch = ch, .fg = t->pen_fg, .bg = t->pen_bg, .attr = t->pen_attr};
     t->cx++;
+    if (t->cx >= t->cols) t->wrap_pending = true;
 }
 
 static void line_feed(term_t *t)
 {
+    t->wrap_pending = false; /* \n cancels a pending wrap (moves one line only) */
     t->cy++;
     if (t->cy > t->bottom) {
         scroll_up(t, t->top, t->bottom, 1);
@@ -321,6 +354,15 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
 {
     int a0 = pn > 0 ? p[0] : 0;
     int oldy = t->cy; /* cursor may move: redraw old + new row */
+    /* cursor-moving (and region-setting) finals cancel a pending wrap */
+    switch (final) {
+    case 'A': case 'B': case 'C': case 'D': case 'E': case 'F':
+    case 'G': case '`': case 'd': case 'H': case 'f': case 'r':
+        t->wrap_pending = false;
+        break;
+    default:
+        break;
+    }
     switch (final) {
     case 'A': {
         t->cy -= (a0 ? a0 : 1);
@@ -489,8 +531,8 @@ static void esc_dispatch(term_t *t, char c)
 {
     int oldy = t->cy;
     switch (c) {
-    case '7': t->saved_cx = t->cx; t->saved_cy = t->cy; break;
-    case '8': t->cx = t->saved_cx; t->cy = t->saved_cy; break;
+    case '7': t->saved_cx = t->cx; t->saved_cy = t->cy; t->wrap_pending = false; break;
+    case '8': t->cx = t->saved_cx; t->cy = t->saved_cy; t->wrap_pending = false; break;
     case 'D': scroll_up(t, 0, t->rows - 1, 1); break;
     case 'M':
         if (t->cy == 0) scroll_down(t, 0, t->rows - 1, 1);
@@ -524,7 +566,9 @@ void term_feed(term_t *t, const uint8_t *data, int len)
                 if ((b & 0xc0) == 0x80) {
                     t->utf8_cp = (t->utf8_cp << 6) | (b & 0x3f);
                     if (--t->utf8_need == 0) {
-                        put_char(t, (uint16_t)t->utf8_cp);
+                        /* substitute before the uint16 cast: non-BMP emoji
+                         * codepoints would truncate past glyph_sub */
+                        put_char(t, glyph_sub(t->utf8_cp));
                     }
                 } else {
                     t->utf8_need = 0; /* invalid continuation: resync, drop byte */
@@ -535,11 +579,13 @@ void term_feed(term_t *t, const uint8_t *data, int len)
                 st = ST_ESC;
             } else if (b == '\r') {
                 t->cx = 0;
+                t->wrap_pending = false;
             } else if (b == '\n') {
                 line_feed(t);
             } else if (b == 0x08) {
                 if (t->cx > 0) t->cx--;
             } else if (b == '\t') {
+                t->wrap_pending = false;
                 t->cx = (t->cx + 8) & ~7;
                 if (t->cx >= t->cols) t->cx = t->cols - 1;
             } else if (b >= 0x20 && b <= 0x7e) {
@@ -594,6 +640,10 @@ void term_feed(term_t *t, const uint8_t *data, int len)
                 if (params[pn - 1] > 9999) params[pn - 1] = 9999;
             } else if (b == ';' || b == ':') {
                 if (pn < 16) params[pn++] = 0;
+            } else if (b >= 0x20 && b <= 0x2f) {
+                /* CSI intermediate byte: consumed, sequence continues —
+                 * e.g. the space in DECSCUSR "\e[2 q"; previously we bailed
+                 * here and printed the final byte ('q') as text */
             } else if (b >= 0x40 && b <= 'z') {
                 csi_dispatch(t, (char)b, params, pn, priv);
                 st = ST_GROUND;
@@ -779,6 +829,11 @@ static int box_dirs(uint16_t cp)
         case 0x2566: return 0x0e;
         case 0x2569: return 0x0d;
         case 0x256c: return 0x0f;
+        /* rounded corners (btop uses these heavily) */
+        case 0x256d: return 0x0a; /* ╭ */
+        case 0x256e: return 0x06; /* ╮ */
+        case 0x256f: return 0x05; /* ╯ */
+        case 0x2570: return 0x09; /* ╰ */
         default: return 0;
     }
 }
@@ -824,7 +879,7 @@ static void proc_glyph(glyph_paint_t *p, int left, int top, uint16_t ch)
     int cw = p->w, lh = p->h;
     int right = left + cw;
     int bottom = top + lh;
-    int thick = lh >= 12 ? 2 : 1;
+    int thick = 1; /* was 2px at lh>=12 — user asked 1px thinner */
 
     if (ch >= 0x2500 && ch <= 0x257f) {
         int dirs = box_dirs(ch);
