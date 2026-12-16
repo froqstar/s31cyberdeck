@@ -1742,30 +1742,32 @@ static void sshkey_open_cb(lv_event_t *e)
 
 /* CPU load %: FreeRTOS per-task run-time stats (CONFIG_FREERTOS_
  * GENERATE_RUN_TIME_STATS). vTaskGetRunTimeStats resets counters per call,
- * so each refresh_topbar pass sees exactly one 5 s window. Load =
- * 100 - sum of idle-task shares. */
+ * so each refresh_topbar pass sees exactly one 5 s window. Load from the
+ * raw runtime values (the % column is normalized oddly in v11):
+ * load = 100 * busy / (busy + idle), both cores combined. */
 static int cpu_load_pct(void)
 {
     static char buf[2048];
     vTaskGetRunTimeStats(buf);
-    int idle = 0;
+    unsigned long long idle = 0, total = 0;
     for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
-        /* "name\tstate\tpriority\truntime\t%" */
+        /* "name\truntime\t\tpct" */
         char *name = line;
         char *tab = strchr(line, '\t');
         if (!tab) {
             continue;
         }
         *tab = '\0';
-        char *pct_s = strrchr(line, '\t');
-        if (!pct_s) {
-            continue;
-        }
+        unsigned long long rt = strtoull(tab + 1, NULL, 10);
+        total += rt;
         if (strncmp(name, "IDLE", 4) == 0) {
-            idle += atoi(pct_s + 1);
+            idle += rt;
         }
     }
-    int load = 100 - idle;
+    if (total == 0) {
+        return 0;
+    }
+    int load = (int)(100 * (total - idle) / total);
     if (load < 0) {
         load = 0;
     }
