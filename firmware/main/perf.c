@@ -46,12 +46,28 @@ void perf_draw_take(int64_t *us, int64_t *n)
     *n = atomic_exchange_explicit(&s_draw_n, 0, memory_order_relaxed);
 }
 
+static atomic_llong s_calls[PERF_C_N];
+
+void perf_call_count(int which)
+{
+    atomic_fetch_add_explicit(&s_calls[which], 1, memory_order_relaxed);
+}
+
+void perf_call_take(int64_t out[PERF_C_N])
+{
+    for (int i = 0; i < PERF_C_N; i++) {
+        out[i] = atomic_exchange_explicit(&s_calls[i], 0, memory_order_relaxed);
+    }
+}
+
 static void stats_task(void *arg)
 {
     for (;;) {
         int64_t b = perf_feed_take();
         int64_t dus = 0, dn = 0;
         perf_draw_take(&dus, &dn);
+        int64_t cc[PERF_C_N];
+        perf_call_take(cc);
 #if CONFIG_ESP_LVGL_ADAPTER_ENABLE_FPS_STATS
         uint32_t fps = 0;
         esp_lv_adapter_get_fps(NULL, &fps); /* NULL = default display */
@@ -60,7 +76,8 @@ static void stats_task(void *arg)
 #endif
         ESP_LOGI(TAG,
                  "fps=%u int_free=%u int_min=%u int_largest=%u psr_free=%u "
-                 "psr_min=%u feed=%lld draw_avg=%lldus draws=%lld/s",
+                 "psr_min=%u feed=%lld draw_avg=%lldus draws=%lld/s "
+                 "rect=%lld label=%lld proc=%lld run=%lld",
                  (unsigned)fps,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -69,7 +86,9 @@ static void stats_task(void *arg)
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
                  (long long)(b / 5),
                  (long long)(dn ? dus / dn : 0),
-                 (long long)(dn / 5));
+                 (long long)(dn / 5),
+                 (long long)cc[PERF_C_RECT], (long long)cc[PERF_C_LABEL],
+                 (long long)cc[PERF_C_PROC], (long long)cc[PERF_C_RUN]);
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
@@ -89,5 +108,7 @@ void perf_feed_count(int len) {}
 int64_t perf_feed_take(void) { return 0; }
 void perf_draw_accum(int64_t us) {}
 void perf_draw_take(int64_t *us, int64_t *n) { *us = 0; *n = 0; }
+void perf_call_count(int which) {}
+void perf_call_take(int64_t out[PERF_C_N]) {}
 
 #endif

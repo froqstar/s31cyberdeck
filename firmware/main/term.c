@@ -63,6 +63,11 @@ struct term_s {
     int utf8_need;    /* continuation bytes still pending (UTF-8 decode state) */
     uint32_t utf8_cp; /* codepoint accumulated so far */
     int dirty_y0, dirty_y1; /* rows touched by the current feed batch (-1 = none) */
+    /* Pre-rendered procedural glyph masks (A8), one per procedural codepoint.
+     * Built at grid setup from char_w/line_h; NULL = fall back to rect draws. */
+    uint8_t *glyph_a8;
+    lv_image_dsc_t *glyph_img;
+    int glyph_stride;
     /* VT parser state — persists across term_feed calls (SSH chunks may split a sequence) */
     int p_st;         /* ST_GROUND / ST_ESC / ST_CSI / ST_OSC */
     int p_params[16]; /* CSI parameters */
@@ -658,6 +663,9 @@ static inline bool color_eq(lv_color_t a, lv_color_t b)
 static void draw_cell_bg(lv_layer_t *layer, int ox, int oy, term_t *t, int x, int y,
                          int w, lv_color_t bg)
 {
+#if CONFIG_CYBERDECK_PERF
+    perf_call_count(PERF_C_RECT);
+#endif
     lv_draw_rect_dsc_t rd;
     lv_draw_rect_dsc_init(&rd);
     rd.bg_color = bg;
@@ -675,6 +683,10 @@ static void draw_cell_bg(lv_layer_t *layer, int ox, int oy, term_t *t, int x, in
 static void draw_text_run(lv_layer_t *layer, int ox, int oy, term_t *t, int x, int y,
                           const char *text, int len, lv_color_t fg, uint8_t attr)
 {
+#if CONFIG_CYBERDECK_PERF
+    perf_call_count(PERF_C_LABEL);
+    perf_call_count(PERF_C_RUN);
+#endif
     lv_draw_label_dsc_t ld;
     lv_draw_label_dsc_init(&ld);
     ld.text = text;
@@ -690,6 +702,9 @@ static void draw_text_run(lv_layer_t *layer, int ox, int oy, term_t *t, int x, i
     lv_draw_label(layer, &ld, &a);
     if (attr & 1) { /* pseudo-bold: second pass shifted 1px */
         ld.ofs_x = 1;
+#if CONFIG_CYBERDECK_PERF
+        perf_call_count(PERF_C_LABEL);
+#endif
         lv_draw_label(layer, &ld, &a);
         ld.ofs_x = 0;
     }
@@ -768,23 +783,45 @@ static int box_dirs(uint16_t cp)
     }
 }
 
-static void fill_rect(lv_layer_t *layer, int x1, int y1, int x2, int y2, lv_color_t c)
+/* Glyph raster target: either live layer rects (fallback path) or an A8 mask
+ * buffer (pre-render path). One geometry implementation, two outputs. */
+typedef struct {
+    lv_layer_t *layer; /* rect mode: non-NULL */
+    uint8_t *buf;      /* mask mode: non-NULL, A8 row-major */
+    int stride, w, h;
+    lv_color_t color;
+} glyph_paint_t;
+
+static void gp_fill(glyph_paint_t *p, int x1, int y1, int x2, int y2)
 {
+    if (p->buf) {
+        if (x1 < 0) x1 = 0;
+        if (y1 < 0) y1 = 0;
+        if (x2 >= p->w) x2 = p->w - 1;
+        if (y2 >= p->h) y2 = p->h - 1;
+        if (x2 < x1 || y2 < y1) return;
+        for (int y = y1; y <= y2; y++) {
+            memset(p->buf + y * p->stride + x1, 255, (size_t)(x2 - x1 + 1));
+        }
+        return;
+    }
+#if CONFIG_CYBERDECK_PERF
+    perf_call_count(PERF_C_RECT);
+#endif
     lv_draw_rect_dsc_t rd;
     lv_draw_rect_dsc_init(&rd);
-    rd.bg_color = c;
+    rd.bg_color = p->color;
     rd.bg_opa = LV_OPA_COVER;
     rd.radius = 0;
     lv_area_t a = { .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2 };
-    lv_draw_rect(layer, &rd, &a);
+    lv_draw_rect(p->layer, &rd, &a);
 }
 
-static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
-                                  int x, int y, uint16_t ch, lv_color_t fg)
+/* Geometry for one glyph, painted via gp_fill. Coordinates absolute for the
+ * layer path, cell-local (0,0) for the mask path. cw/lh from the paint target. */
+static void proc_glyph(glyph_paint_t *p, int left, int top, uint16_t ch)
 {
-    int cw = t->char_w, lh = t->line_h;
-    int left = ox + x * cw;
-    int top = oy + y * lh;
+    int cw = p->w, lh = p->h;
     int right = left + cw;
     int bottom = top + lh;
     int thick = lh >= 12 ? 2 : 1;
@@ -794,28 +831,28 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
         if (!dirs) return;
         int cx = left + cw / 2;
         int cy = top + lh / 2;
-        if (dirs & 1) fill_rect(layer, cx - thick / 2, top, cx + thick / 2, cy, fg);    /* up */
-        if (dirs & 2) fill_rect(layer, cx - thick / 2, cy, cx + thick / 2, bottom, fg); /* down */
-        if (dirs & 4) fill_rect(layer, left, cy - thick / 2, cx, cy + thick / 2, fg);   /* left */
-        if (dirs & 8) fill_rect(layer, cx, cy - thick / 2, right, cy + thick / 2, fg);  /* right */
+        if (dirs & 1) gp_fill(p, cx - thick / 2, top, cx + thick / 2, cy);    /* up */
+        if (dirs & 2) gp_fill(p, cx - thick / 2, cy, cx + thick / 2, bottom); /* down */
+        if (dirs & 4) gp_fill(p, left, cy - thick / 2, cx, cy + thick / 2);   /* left */
+        if (dirs & 8) gp_fill(p, cx, cy - thick / 2, right, cy + thick / 2);  /* right */
         return;
     }
 
     /* block elements */
     if (ch == 0x2588) {                              /* █ full block */
-        fill_rect(layer, left, top, right, bottom, fg);
+        gp_fill(p, left, top, right, bottom);
     } else if (ch == 0x2580) {                       /* ▀ upper half */
-        fill_rect(layer, left, top, right, top + lh / 2, fg);
+        gp_fill(p, left, top, right, top + lh / 2);
     } else if (ch == 0x2584) {                       /* ▄ lower half */
-        fill_rect(layer, left, top + lh / 2, right, bottom, fg);
+        gp_fill(p, left, top + lh / 2, right, bottom);
     } else if (ch == 0x258c) {                       /* ▌ left half */
-        fill_rect(layer, left, top, left + cw / 2, bottom, fg);
+        gp_fill(p, left, top, left + cw / 2, bottom);
     } else if (ch == 0x2590 || ch == 0x2595) {       /* ▐ ▕ right half */
-        fill_rect(layer, left + cw / 2, top, right, bottom, fg);
+        gp_fill(p, left + cw / 2, top, right, bottom);
     } else if (ch >= 0x2581 && ch <= 0x2587) {       /* ▁▂▃▄▅▆▇ bottom n/8 */
         int n = ch - 0x2580;
         int h = lh * n / 8;
-        fill_rect(layer, left, bottom - h, right, bottom, fg);
+        gp_fill(p, left, bottom - h, right, bottom);
     } else if (ch >= 0x2591 && ch <= 0x2593) {       /* ░▒▓ shades: dot grid */
         int dens = ch - 0x2590; /* 1=light 2=medium 3=dark */
         int bs = 2;
@@ -826,7 +863,7 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
                 if (dens == 2) fill = (idx % 2) == 0;      /* ~50% checkerboard */
                 else if (dens == 1) fill = (idx % 4) == 0; /* ~25% */
                 else fill = (idx % 4) != 0;                 /* ~75% */
-                if (fill) fill_rect(layer, xx, yy, xx + bs - 1, yy + bs - 1, fg);
+                if (fill) gp_fill(p, xx, yy, xx + bs - 1, yy + bs - 1);
                 idx++;
             }
         }
@@ -841,14 +878,14 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
             if (bits & (1 << b)) {
                 int px = left + (colx[b] ? cw * 3 / 4 : cw / 4);
                 int py = top + lh * (2 * rowy[b] + 1) / 8;
-                fill_rect(layer, px - d, py - d, px + d, py + d, fg);
+                gp_fill(p, px - d, py - d, px + d, py + d);
             }
         }
         return;
     }
     /* ■ black square */
     if (ch == 0x25a0) {
-        fill_rect(layer, left + 1, top + 1, right - 1, bottom - 1, fg);
+        gp_fill(p, left + 1, top + 1, right - 1, bottom - 1);
         return;
     }
     /* ▲ ▼ triangles */
@@ -859,7 +896,7 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
             int t = (yy - top) * 255 / (lh > 0 ? lh : 1); /* 0 top .. 255 bottom */
             int frac = up ? t : 255 - t;
             int hw = cw * frac / 510;
-            fill_rect(layer, cx - hw, yy, cx + hw, yy, fg);
+            gp_fill(p, cx - hw, yy, cx + hw, yy);
         }
         return;
     }
@@ -870,7 +907,7 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
         for (int dy = -r; dy <= r; dy++) {
             int n = r * r - dy * dy, w = 0;
             while ((w + 1) * (w + 1) <= n) w++;
-            fill_rect(layer, cx - w, cy + dy, cx + w, cy + dy, fg);
+            gp_fill(p, cx - w, cy + dy, cx + w, cy + dy);
         }
         return;
     }
@@ -879,16 +916,16 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
         int cx = left + cw / 2, cy = top + lh / 2;
         int dir = ch - 0x2190; /* 0=left 1=up 2=right 3=down */
         int head = (cw < lh ? cw : lh) / 3; if (head < 3) head = 3;
-        if (dir == 0)      fill_rect(layer, left, cy - thick / 2, right - head, cy + thick / 2, fg);
-        else if (dir == 2) fill_rect(layer, left + head, cy - thick / 2, right, cy + thick / 2, fg);
-        else if (dir == 1) fill_rect(layer, cx - thick / 2, top + head, cx + thick / 2, bottom, fg);
-        else               fill_rect(layer, cx - thick / 2, top, cx + thick / 2, bottom - head, fg);
+        if (dir == 0)      gp_fill(p, left, cy - thick / 2, right - head, cy + thick / 2);
+        else if (dir == 2) gp_fill(p, left + head, cy - thick / 2, right, cy + thick / 2);
+        else if (dir == 1) gp_fill(p, cx - thick / 2, top + head, cx + thick / 2, bottom);
+        else               gp_fill(p, cx - thick / 2, top, cx + thick / 2, bottom - head);
         for (int i = 0; i < head; i++) {
             int hw;
-            if (dir == 0)      { hw = lh * i / (2 * head); fill_rect(layer, left + i, cy - hw, left + i, cy + hw, fg); }
-            else if (dir == 2) { hw = lh * i / (2 * head); fill_rect(layer, right - 1 - i, cy - hw, right - 1 - i, cy + hw, fg); }
-            else if (dir == 1) { hw = cw * i / (2 * head); fill_rect(layer, cx - hw, top + i, cx + hw, top + i, fg); }
-            else               { hw = cw * i / (2 * head); fill_rect(layer, cx - hw, bottom - 1 - i, cx + hw, bottom - 1 - i, fg); }
+            if (dir == 0)      { hw = lh * i / (2 * head); gp_fill(p, left + i, cy - hw, left + i, cy + hw); }
+            else if (dir == 2) { hw = lh * i / (2 * head); gp_fill(p, right - 1 - i, cy - hw, right - 1 - i, cy + hw); }
+            else if (dir == 1) { hw = cw * i / (2 * head); gp_fill(p, cx - hw, top + i, cx + hw, top + i); }
+            else               { hw = cw * i / (2 * head); gp_fill(p, cx - hw, bottom - 1 - i, cx + hw, bottom - 1 - i); }
         }
         return;
     }
@@ -918,7 +955,7 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
                         int y1 = sy + r * bh / 5, y2 = sy + (r + 1) * bh / 5 - 1;
                         if (x2 < x1) x2 = x1;
                         if (y2 < y1) y2 = y1;
-                        fill_rect(layer, x1, y1, x2, y2, fg);
+                        gp_fill(p, x1, y1, x2, y2);
                     }
                 }
             }
@@ -929,15 +966,107 @@ static void draw_procedural_glyph(lv_layer_t *layer, int ox, int oy, term_t *t,
     if (ch == 0x21b5) {
         int sx = left + cw * 3 / 4;
         int by = top + lh * 2 / 3;
-        fill_rect(layer, sx - thick / 2, top + 1, sx + thick / 2, by, fg);
-        fill_rect(layer, left + 1, by - thick / 2, sx, by + thick / 2, fg);
+        gp_fill(p, sx - thick / 2, top + 1, sx + thick / 2, by);
+        gp_fill(p, left + 1, by - thick / 2, sx, by + thick / 2);
         int ah = lh / 4; if (ah < 2) ah = 2;
         for (int i = 0; i < ah; i++) {
-            fill_rect(layer, left + 1 + i, by - i, left + 1 + i, by + i, fg);
+            gp_fill(p, left + 1 + i, by - i, left + 1 + i, by + i);
         }
         return;
     }
     /* quadrant / other block elements: not drawn */
+}
+
+/* Codepoint table for the pre-rendered glyph masks, in index order. Ranges:
+ * box 0x2500-0x257f (128), blocks 0x2580-0x259f (32), braille 0x2800-0x28ff
+ * (256), then the singles is_procedural_glyph accepts. */
+#define PROC_N (128 + 32 + 256 + 13)
+
+static uint16_t proc_cp(int i)
+{
+    if (i < 128) return 0x2500 + i;
+    i -= 128;
+    if (i < 32) return 0x2580 + i;
+    i -= 32;
+    if (i < 256) return 0x2800 + i;
+    i -= 256;
+    static const uint16_t singles[13] = {
+        0x25a0, 0x25b2, 0x25bc, 0x00b0, 0x2190, 0x2191, 0x2192, 0x2193,
+        0x00b9, 0x00b2, 0x00b3, 0x2074, 0x21b5,
+    };
+    return i < 13 ? singles[i] : 0;
+}
+
+/* Index into the glyph table for a procedural codepoint, or -1. */
+static int proc_index(uint16_t ch)
+{
+    if (ch >= 0x2500 && ch <= 0x257f) return ch - 0x2500;
+    if (ch >= 0x2580 && ch <= 0x259f) return 128 + ch - 0x2580;
+    if (ch >= 0x2800 && ch <= 0x28ff) return 160 + ch - 0x2800;
+    static const uint16_t singles[13] = {
+        0x25a0, 0x25b2, 0x25bc, 0x00b0, 0x2190, 0x2191, 0x2192, 0x2193,
+        0x00b9, 0x00b2, 0x00b3, 0x2074, 0x21b5,
+    };
+    for (int i = 0; i < 13; i++) {
+        if (singles[i] == ch) return 416 + i;
+    }
+    return -1;
+}
+
+/* Rasterize every procedural codepoint into A8 masks sized char_w×line_h.
+ * Empty glyphs get a NULL descriptor (drawn as nothing). PSRAM-resident:
+ * read-only, cached by the MMU, never written at runtime. */
+static void proc_build(term_t *t)
+{
+    int cw = t->char_w, lh = t->line_h;
+    if (cw <= 0 || lh <= 0) return;
+    int stride = (cw + 3) & ~3; /* LVGL A8 stride alignment */
+    size_t sz = (size_t)PROC_N * stride * lh;
+    t->glyph_a8 = heap_caps_malloc_prefer(sz, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+    t->glyph_img = heap_caps_malloc_prefer(PROC_N * sizeof(lv_image_dsc_t),
+                                           MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+    if (!t->glyph_a8 || !t->glyph_img) {
+        heap_caps_free(t->glyph_a8); t->glyph_a8 = NULL;
+        heap_caps_free(t->glyph_img); t->glyph_img = NULL;
+        ESP_LOGW("term", "glyph masks alloc failed (%u B) — rect fallback", (unsigned)sz);
+        return;
+    }
+    memset(t->glyph_a8, 0, sz);
+    t->glyph_stride = stride;
+    for (int i = 0; i < PROC_N; i++) {
+        uint8_t *m = t->glyph_a8 + (size_t)i * stride * lh;
+        glyph_paint_t p = {
+            .layer = NULL, .buf = m, .stride = stride, .w = cw, .h = lh,
+        };
+        proc_glyph(&p, 0, 0, proc_cp(i));
+        lv_image_dsc_t *d = &t->glyph_img[i];
+        memset(d, 0, sizeof(*d));
+        /* skip fully empty glyphs (e.g. unmapped box codepoints) */
+        bool empty = true;
+        for (int y = 0; y < lh && empty; y++) {
+            for (int x = 0; x < cw; x++) {
+                if (m[y * stride + x]) { empty = false; break; }
+            }
+        }
+        if (empty) continue; /* descriptor stays zeroed → NULL data */
+        d->header.magic = LV_IMAGE_HEADER_MAGIC;
+        d->header.cf = LV_COLOR_FORMAT_A8;
+        d->header.w = cw;
+        d->header.h = lh;
+        d->header.stride = stride;
+        d->data = m;
+        d->data_size = (uint32_t)stride * lh; /* decoder validates size >= stride*h */
+    }
+    ESP_LOGI("term", "glyph masks: %d glyphs %dx%d stride=%d (%u B)",
+             PROC_N, cw, lh, stride, (unsigned)sz);
+}
+
+static void proc_free(term_t *t)
+{
+    heap_caps_free(t->glyph_a8);
+    t->glyph_a8 = NULL;
+    heap_caps_free(t->glyph_img);
+    t->glyph_img = NULL;
 }
 
 static void term_draw_cb(lv_event_t *e)
@@ -994,10 +1123,33 @@ static void term_draw_cb(lv_event_t *e)
                 bg = tmp;
             }
             if (is_procedural_glyph(c->ch)) {
+#if CONFIG_CYBERDECK_PERF
+                perf_call_count(PERF_C_PROC);
+#endif
                 if (!color_eq(bg, t->bg_def)) {
                     draw_cell_bg(layer, ox, oy, t, x, y, 1, bg);
                 }
-                draw_procedural_glyph(layer, ox, oy, t, x, y, c->ch, fg);
+                int gi = proc_index(c->ch);
+                if (t->glyph_img && gi >= 0 && t->glyph_img[gi].data) {
+                    /* one blended A8 image per glyph instead of up to 8 rects */
+                    lv_draw_image_dsc_t id;
+                    lv_draw_image_dsc_init(&id);
+                    id.src = &t->glyph_img[gi];
+                    id.recolor = fg;
+                    lv_area_t a = {
+                        .x1 = ox + x * t->char_w,
+                        .y1 = oy + y * t->line_h,
+                        .x2 = ox + (x + 1) * t->char_w - 1,
+                        .y2 = oy + (y + 1) * t->line_h - 1,
+                    };
+                    lv_draw_image(layer, &id, &a);
+                } else {
+                    glyph_paint_t p = {
+                        .layer = layer, .buf = NULL, .stride = 0,
+                        .w = t->char_w, .h = t->line_h, .color = fg,
+                    };
+                    proc_glyph(&p, ox + x * t->char_w, oy + y * t->line_h, c->ch);
+                }
                 x++;
                 continue;
             }
@@ -1166,6 +1318,8 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
     t->rows = rows;
     alloc_cells(t);
     alloc_sb(t);
+    proc_free(t);
+    proc_build(t);
     clear_screen(t);
     t->dirty_y0 = -1;
     t->dirty_y1 = -1;
@@ -1192,6 +1346,7 @@ void term_destroy(term_t *t)
     if (t->sb) {
         heap_caps_free(t->sb);
     }
+    proc_free(t);
     free(t);
 }
 

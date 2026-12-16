@@ -41,6 +41,8 @@ numbers that matter are embedded here).
   covers the screen, it auto-opens tmux session `cyberdeck-perf` on host 0 and
   sends `btop\r` — reproducible render load, no human. Requires btop on the
   remote host. Logs: `perf: autotest: opened tab tid=…`, `btop sent to tab …`.
+  Perf builds also skip the lock screen entirely (`ui_lock_show` no-op under
+  `CONFIG_CYBERDECK_PERF`) so the `!ui_lock_active()` gate passes unattended.
 - Serial capture: `/tmp/opencode/sercap.py <port> <seconds> <out>` (pyserial,
   IDF python env: `~/.espressif/python_env/idf6.1_py3.15_env/bin/python`).
 - Sim: `sim_native` builds term.c/ui.c with stubs (perf.c included, stubs when
@@ -135,17 +137,65 @@ each) + u8 attr = 10 B → 46080 B/screen. Split view: 85 cols (spleen12).
 
 ## 5. Leads for next session (priority order)
 
-1. **Glyph cache investigation** — where LVGL keeps glyph bitmaps, hit rate
-   under btop, SRAM cache candidate. Cells experiment says buffer *location*
-   of the grid doesn't matter; glyph fetch is inside the 125 ms and untested.
-2. **Run-count reduction** — profile lv_draw_label call count per frame
-   (btop color density → short runs). Merging adjacent same-style cells is
-   already done per run; check whether runs are fragmenting more than
-   necessary (e.g. per-cell bg rects vs per-run).
+1. **Glyph cache investigation** — RESOLVED (static, 2026-12-16): LVGL9
+   `fmt_txt` fonts have **no glyph bitmap cache at all**; every
+   `lv_draw_label` decodes each glyph via `lv_font_get_bitmap_fmt_txt`, and
+   with `SPIRAM_RODATA=y` + `SPIRAM_FLASH_LOAD_TO_PSRAM=y` the font dmap is
+   in PSRAM — so every glyph is a PSRAM read per redraw. `LV_CACHE_DEF_SIZE=0`
+   is the *image* cache, not fonts. Not a config lever; an SRAM glyph cache
+   would mean a custom font wrapper or switching to a cached font format.
+   Cells experiment says buffer *location* of the grid doesn't matter; glyph
+   fetch is inside the 125 ms.
+
+   **RESULT of experiment #3 (XIP off, 2026-12-16, unattended autotest):**
+   `SPIRAM_XIP_FROM_PSRAM=n` (force-drops FETCH_INSTRUCTIONS/RODATA/
+   FLASH_LOAD_TO_PSRAM — they are `select`ed by it) under the same btop
+   autotest: draw_avg **128–137 ms** vs baseline **120–133 ms** → flat/no
+   gain. Cells even landed in SRAM that run (0x2f…, more internal free) —
+   known-neutral. **Verdict: PSRAM-bus contention from code fetch is NOT
+   the draw bottleneck** (at this load). Config reverted. Consequence for
+   lead #4: bus-contention gate FAILS → a SRAM line-buffer staging flush
+   is not justified as-is; only a full bypass renderer (kills per-call
+   overhead directly) remains as the lever, and it's a big change.
+2. **Run-count reduction** — RESOLVED (instrumented counters, 2026-12-16,
+   btop autotest): per frame ≈ **450 runs, ~540 lv_draw_label, ~8,400
+   lv_draw_rect**, ~2,150 procedural-glyph cells (47% of the 4,608-cell
+   screen). Rect:label ≈ 15:1 — the cost is procedural glyphs (braille/block,
+   1–8 `fill_rect` each) and per-run bg rects, not text shaping. Levers in
+   order of size: (a) pre-rendered glyph bitmaps for braille/block/box drawn
+   as one lv_draw_image each (kills ~80% of rect calls), (b) merge same-color
+   adjacent fill_rects within a glyph row, (c) full bypass renderer. PERF line
+   now carries `rect= label= proc= run=` per 5 s window.
+
+   **RESULT (pre-rendered A8 glyph masks, 2026-12-16, on-device autotest):**
+   429 procedural codepoints rasterized once per grid setup into A8 masks
+   (8x14 stride 8 = 48 KB PSRAM, read-only), each glyph drawn as one
+   `lv_draw_image(recolor=fg)` — A8 path is a single blend, no decoder
+   transform. Gotcha fixed during bring-up: `lv_image_dsc_t.data_size` must
+   be set (`lv_draw_buf_init` rejects data_size < stride*h → decoder open
+   fails silently → glyphs invisible; reproduced + verified in sim_native
+   before flashing). Measured: rect calls/frame ~8,400 → ~2,500 (3.4x
+   fewer), draw_avg 125.7 → 118.5 ms mean (**~6 %**) — far less than the
+   call reduction implies: per-glyph `lv_draw_image` still pays
+   decoder-open/draw-task machinery per glyph. Verdict: keep (small real
+   win, no regression); remaining lever is the bypass renderer writing
+   mask pixels straight into the framebuffer, skipping LVGL draw tasks
+   for glyphs entirely.
 3. **FETCH_INSTRUCTIONS=n** experiment (§3.4) — one sdkconfig flip, autotest
    re-run, compare draw_avg.
-4. **Runtime stats** for per-task CPU % to confirm the draw-path share.
-5. Only then: IRAM_ATTR on term_feed/draw hot paths (no IRAM usage in app
+4. **SRAM line-buffer flush experiment** — assemble one terminal line in a
+   ~1.5 KB SRAM pixel buffer (128 cols × 6 px × 2 B RGB565 at spleen12),
+   then one contiguous DMA burst to the PSRAM framebuffer per line (~36
+   bursts/frame vs ~60+ small scattered writes). Saves PSRAM *write bursts*,
+   NOT lv_draw_* call count — LVGL still walks runs and blits glyphs the
+   same. Cuts calls too only if it becomes a full bypass renderer (drop
+   LVGL font pipeline for the widget — much bigger change). **Gate: only
+   worth building if experiment #3 shows bus contention matters**; if #3 is
+   flat, per-call CPU overhead dominates and staging buffers won't help.
+   SRAM cost fits fragmented heap (~36-40 KB largest block); a full-screen
+   buffer (660 KB) does not fit at all.
+5. **Runtime stats** for per-task CPU % to confirm the draw-path share.
+6. Only then: IRAM_ATTR on term_feed/draw hot paths (no IRAM usage in app
    code today; zero-cost to try, small gain expected if #3 shows bus
    contention).
 
