@@ -72,6 +72,11 @@ typedef struct {
                       * not wedge the dropdown forever — no EOF arrives) */
     char *list_acc;
     int list_acc_len;
+    /* non-blocking `tmux kill-session` state (own channel: a listing may be
+     * in flight when a kill is queued) */
+    ssh_channel kill_ch;
+    int64_t kill_t0;
+    char kill_name[SSHM_SESS_LEN]; /* reported back in the SSHM_KILLED event */
     /* Held terminal data when the event queue was full (backpressure):
      * a ring of whole chunk records (tab + data), flushed before the next
      * channel read. The SSH side never blocks and (almost) never drops —
@@ -105,7 +110,7 @@ static int s_host_n;
 static SemaphoreHandle_t s_host_lock;
 
 typedef struct {
-    enum { CMD_LIST, CMD_OPEN, CMD_CLOSE, CMD_INPUT, CMD_RESIZE } op;
+    enum { CMD_LIST, CMD_OPEN, CMD_CLOSE, CMD_INPUT, CMD_RESIZE, CMD_KILL } op;
     int tab;
     bool tmux; /* CMD_OPEN: false = plain shell channel */
     char session[SSHM_SESS_LEN];
@@ -512,6 +517,50 @@ static void service_listing(host_t *h)
     /* no data yet, channel alive: wait. */
 }
 
+/* ---------- non-blocking `tmux kill-session` ---------- */
+
+static void kill_finalize(host_t *h, int status) /* status: 0 = killed */
+{
+    sshm_ev_t ev = {0};
+    ev.host = h->host;
+    ev.tab = -1;
+    if (status == 0) {
+        ev.type = SSHM_KILLED;
+        snprintf(ev.sessions[0], SSHM_SESS_LEN, "%s", h->kill_name);
+        ev.n_sessions = 1;
+    } else {
+        ev.type = SSHM_FAILED;
+        ev.err = -10;
+    }
+    if (h->kill_ch) {
+        ssh_channel_send_eof(h->kill_ch);
+        ssh_channel_free(h->kill_ch);
+        h->kill_ch = NULL;
+    }
+    ESP_LOGI(TAG, "h%d: kill '%s' status %d", h->host, h->kill_name, status);
+    post_ev(&ev);
+}
+
+/* Drain a kill's stderr, then EOF -> exit status decides the event. Never
+ * blocks the task (same pattern as service_listing). */
+static void service_kill(host_t *h)
+{
+    if (!h->kill_ch) {
+        return;
+    }
+    if (esp_timer_get_time() - h->kill_t0 > LIST_TIMEOUT_US) {
+        ESP_LOGW(TAG, "h%d: kill timed out (ssh err: %s)", h->host,
+                 h->ses ? ssh_get_error(h->ses) : "?");
+        kill_finalize(h, -1);
+        return;
+    }
+    drain_stderr(h->kill_ch);
+    if (ssh_channel_is_eof(h->kill_ch) || ssh_channel_is_closed(h->kill_ch)) {
+        int status = ssh_channel_get_exit_status(h->kill_ch);
+        kill_finalize(h, status == 0 ? 0 : -1);
+    }
+}
+
 /* ---------- command handling ---------- */
 
 static void handle_cmd(host_t *h, cmd_t *cmd)
@@ -556,6 +605,42 @@ static void handle_cmd(host_t *h, cmd_t *cmd)
         h->listing = true;
         h->list_t0 = esp_timer_get_time();
         h->list_acc_len = 0;
+        return;
+    }
+    case CMD_KILL: {
+        if (!session_name_ok(cmd->session)) {
+            ev.type = SSHM_FAILED;
+            ev.err = -10;
+            post_ev(&ev);
+            return;
+        }
+        ssh_channel ch = ssh_channel_new(h->ses);
+        if (ch == NULL || ssh_channel_open_session(ch) != SSH_OK) {
+            if (ch) {
+                ssh_channel_free(ch);
+            }
+            ev.type = SSHM_FAILED;
+            ev.err = -10;
+            post_ev(&ev);
+            return;
+        }
+        /* '=' forces an EXACT name match: tmux -t is prefix-match by default,
+         * so "main" must not kill "main2". Whitelisted name => no quoting. */
+        char cmdstr[SSHM_SESS_LEN + 32];
+        snprintf(cmdstr, sizeof(cmdstr), "tmux kill-session -t '=%s'", cmd->session);
+        if (ssh_channel_request_exec(ch, cmdstr) != SSH_OK) {
+            ssh_channel_send_eof(ch);
+            ssh_channel_free(ch);
+            ev.type = SSHM_FAILED;
+            ev.err = -10;
+            post_ev(&ev);
+            return;
+        }
+        /* kill-session prints nothing on success; diagnostics go to stderr.
+         * Drain non-blocking via service_kill; exit status decides the event. */
+        h->kill_ch = ch;
+        h->kill_t0 = esp_timer_get_time();
+        snprintf(h->kill_name, sizeof(h->kill_name), "%s", cmd->session);
         return;
     }
     case CMD_OPEN: {
@@ -712,6 +797,12 @@ static void host_task(void *arg)
                 h->list_ch = NULL;
                 h->listing = false;
             }
+            if (h->kill_ch) {
+                if (ssh_is_connected(h->ses)) {
+                    ssh_channel_free(h->kill_ch);
+                }
+                h->kill_ch = NULL;
+            }
             ev->type = SSHM_LOST;
             ev->host = h->host;
             ev->tab = -1;
@@ -755,6 +846,7 @@ static void host_task(void *arg)
             continue;
         }
         service_listing(h);
+        service_kill(h);
 
         /* Flush data held from a previous full-queue tick first (the queue
          * drains one event per ui_task iteration; hold beats drop for a
@@ -1047,6 +1139,30 @@ void sshm_list_sessions(int host)
     }
     cmd->op = CMD_LIST;
     cmd->tab = -1;
+    queue_cmd(h, cmd);
+    free(cmd);
+}
+
+void sshm_kill_session(int host, const char *session)
+{
+    host_t *h = host_by_idx(host);
+    if (!h || session == NULL || !*session) {
+        return;
+    }
+    /* cmd_t is ~4 KB — build on the heap (callers run on small stacks). */
+    cmd_t *cmd = calloc(1, sizeof(cmd_t));
+    if (cmd == NULL) {
+        ESP_LOGE(TAG, "h%d cmd alloc failed", host);
+        return;
+    }
+    cmd->op = CMD_KILL;
+    cmd->tab = -1;
+    size_t sl = strlen(session);
+    if (sl >= SSHM_SESS_LEN) {
+        sl = SSHM_SESS_LEN - 1;
+    }
+    memcpy(cmd->session, session, sl);
+    cmd->session[sl] = '\0';
     queue_cmd(h, cmd);
     free(cmd);
 }

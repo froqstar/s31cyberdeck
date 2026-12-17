@@ -10,11 +10,12 @@
 typedef enum {
     SSHM_CONNECTED, /* host session up (initial or after reconnect) */
     SSHM_LOST,      /* host session dropped; auto-reconnect in progress */
-    SSHM_FAILED,    /* tab<0: connect/list failed; tab>=0: exec failed */
+    SSHM_FAILED,    /* tab<0: connect/list/kill failed; tab>=0: exec failed */
     SSHM_SESSIONS,  /* `tmux ls` results for `host` */
     SSHM_DATA,      /* terminal output for (host, tab) */
     SSHM_EOF,       /* remote closed (host, tab) */
     SSHM_TAB_OPEN,  /* exec accepted for (host, tab) */
+    SSHM_KILLED,    /* `tmux kill-session` done; name in sessions[0] */
 } sshm_ev_type_t;
 
 #define SSHM_SESS_MAX 8
@@ -66,6 +67,10 @@ bool sshm_next_event(sshm_ev_t *ev, int timeout_ms);
 
 /* Queue per-host commands. All safe to call from any task. */
 void sshm_list_sessions(int host);
+/* Kill one tmux session (exact name): `tmux kill-session -t '=NAME'` on a
+ * transient channel. Result: SSHM_KILLED (name in ev.sessions[0]) or
+ * SSHM_FAILED err -10. */
+void sshm_kill_session(int host, const char *session);
 bool sshm_open_tab(int host, int tab, const char *session, int cols, int rows,
                    bool tmux);
 void sshm_close_tab(int host, int tab);

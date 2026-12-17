@@ -38,3 +38,9 @@ term_t *ui_sim_tab_term(int idx);
 
 /* Sim-only: force a tab's grid (e.g. deck's 128x36) before feeding. */
 void ui_sim_set_grid(int idx, int cols, int rows);
+
+/* Sim-only: open the tmux session picker with `names` (n entries, no SSH). */
+void ui_sim_sessions(const char *const *names, int n);
+
+/* Sim-only: open the kill-confirm panel for `name` over the current screen. */
+void ui_sim_kill_confirm(const char *name);

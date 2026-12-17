@@ -19,6 +19,8 @@
  * Normal UI (post-wizard/lock) overlays:
  *   --png dd.ppm ... --dd                     host dropdown (hint if no peers)
  *   --png ddh.ppm ... --hosts a,b,c --dd      host dropdown with fake peers
+ *   --png dds.ppm --ddsess a,b,c              tmux session picker (delete btns)
+ *   --png dck.ppm --ddsess a,b --ddsesskill b kill-confirm panel
  *   --png key.ppm ... --sshkey                SSH public-key panel
  *
  * Split-view hero render (two demo tabs, no SSH; content fed from capture
@@ -144,6 +146,8 @@ int main(int argc, char **argv)
     const char *unlock_mode = NULL;
     const char *hosts_arg = NULL;
     const char *split_arg = NULL;
+    const char *ddsess_arg = NULL;   /* comma-separated tmux session names */
+    const char *ddsesskill = NULL;   /* open the kill-confirm for this name */
     const char *feed0 = NULL, *feed1 = NULL;
     const char *grid0 = NULL; /* "128x36": force tab 0's grid before feeding */
     const char *grid1 = NULL; /* same for tab 1 */
@@ -166,6 +170,8 @@ int main(int argc, char **argv)
         {"no-pair", no_argument,       0, 'n'},
         {"sshkey",  no_argument,       0, 'k'},
         {"dd",      no_argument,       0, 'D'},
+        {"ddsess",  required_argument, 0, 'J'},
+        {"ddsesskill", required_argument, 0, 'L'},
         {"split",   required_argument, 0, 's'},
         {"feed0",   required_argument, 0, 'f'},
         {"feed1",   required_argument, 0, 'g'},
@@ -177,7 +183,7 @@ int main(int argc, char **argv)
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:f:g:G:H:X:i:I:", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:X:i:I:", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -191,6 +197,8 @@ int main(int argc, char **argv)
         case 'n': no_pair = true; break;
         case 'k': sshkey = true; break;
         case 'D': show_dd = true; break;
+        case 'J': ddsess_arg = optarg; break;
+        case 'L': ddsesskill = optarg; break;
         case 's': split_arg = optarg; break;
         case 'f': feed0 = optarg; break;
         case 'g': feed1 = optarg; break;
@@ -259,6 +267,20 @@ int main(int argc, char **argv)
                 p = comma + 1;
             }
             sshm_set_hosts(hs, hn);
+        }
+        /* Overlay renders (--dd/--ddsess/--sshkey) sit on the normal UI:
+         * get past the lock screen (stored password) first, like the steps
+         * path does. */
+        if ((show_dd || ddsess_arg || sshkey) && ui_lock_active()) {
+            for (const char *p = prov_password(); *p; p++) {
+                send_key((uint32_t)(unsigned char)*p);
+            }
+            send_key(LV_KEY_ENTER);
+            for (int i = 0; i < 300 && ui_lock_active(); i++) {
+                usleep(6000);
+                lv_timer_handler();
+            }
+            fprintf(stderr, "lock after unlock keys: %d\n", (int)ui_lock_active());
         }
     }
 
@@ -336,6 +358,7 @@ int main(int argc, char **argv)
     int64_t t0 = esp_timer_get_time();
     bool type_sent = false, wifi_set = false, unlock_sent = false, sshkey_sent = false;
     bool dd_sent = false;
+    bool ddsess_sent = false, ddsesskill_sent = false;
     bool split_sent = false, feed_sent = false;
     for (;;) {
         double el = (double)(esp_timer_get_time() - t0) / 1e6;
@@ -384,6 +407,34 @@ int main(int argc, char **argv)
             dd_sent = true;
             if (lvgl_display_lock(100)) {
                 ui_show_host_dropdown();
+                lvgl_display_unlock();
+            }
+        }
+        if (ddsess_arg && !ddsess_sent && el > 1.0) {
+            /* Open the tmux session picker (no SSH: names injected). */
+            ddsess_sent = true;
+            const char *names[SSHM_SESS_MAX];
+            int nn = 0;
+            char buf[256];
+            snprintf(buf, sizeof buf, "%s", ddsess_arg);
+            for (char *tok = strtok(buf, ","); tok && nn < SSHM_SESS_MAX;
+                 tok = strtok(NULL, ",")) {
+                names[nn++] = tok;
+            }
+            if (lvgl_display_lock(100)) {
+                ui_sim_sessions(names, nn);
+                lvgl_display_unlock();
+            }
+        }
+        if (ddsesskill && !ddsesskill_sent && el > 1.2) {
+            /* Kill-confirm panel over the picker (open it first if needed). */
+            ddsesskill_sent = true;
+            if (lvgl_display_lock(100)) {
+                if (!ddsess_sent) {
+                    const char *one[1] = {ddsesskill};
+                    ui_sim_sessions(one, 1);
+                }
+                ui_sim_kill_confirm(ddsesskill);
                 lvgl_display_unlock();
             }
         }

@@ -54,7 +54,8 @@ configure_file(${SIM_DIR}/sim_config.h.in ${CMAKE_BINARY_DIR}/sim_config.h @ONLY
 
 # Headless SSH-terminal sim: compiles the real sshmgr.c, which now needs the
 # sshkey stub + esp_err.h, so it pulls in the uistub stub layer as well.
-if(SDL2_FOUND)
+# SDL2 is optional: it only drives the interactive window; --selftest is
+# headless, so the target builds without it (SIM_NO_SDL guards main_sim.c).
 add_executable(cyberdeck_sim
     ${MAIN_DIR}/sshmgr.c
     ${MAIN_DIR}/perf.c
@@ -73,12 +74,14 @@ target_include_directories(cyberdeck_sim PRIVATE
     ${MAIN_DIR}
     ${LIBSSH_MIRROR}/include
     ${LIBSSH_BUILD}/include
-    ${SDL2_INCLUDE_DIRS}
 )
 
 target_compile_definitions(cyberdeck_sim PRIVATE
     LV_CONF_INCLUDE_SIMPLE
 )
+if(NOT SDL2_FOUND)
+    target_compile_definitions(cyberdeck_sim PRIVATE SIM_NO_SDL)
+endif()
 
 # Force-include the generated host config into every translation unit.
 target_compile_options(cyberdeck_sim PRIVATE -include ${CMAKE_BINARY_DIR}/sim_config.h)
@@ -89,7 +92,6 @@ target_link_libraries(cyberdeck_sim PRIVATE
     ${SDL2_LIBRARIES}
     crypto ssl z pthread m
 )
-endif()
 
 # ---------- headless UI render harness (real ui.c, stubbed peripherals) ----------
 add_executable(cyberdeck_sim_ui

@@ -72,6 +72,7 @@ typedef struct {
     char sess[SSHM_SESS_LEN];
     int pane;
     term_t *term;
+    bool tmux; /* false = plain ssh shell: closes without the kill prompt */
 } tab_t;
 
 static tab_t tabs[MAX_TABS];
@@ -124,6 +125,14 @@ static dd_state_t dd_state = DD_HOSTS;
 static int dd_hi = 0, dd_pane = 0;
 static char s_sessions[SSHM_SESS_MAX][SSHM_SESS_LEN];
 static int s_n_sessions = 0;
+
+/* session-kill confirm state (picker delete + tmux tab-close prompt) */
+typedef enum { KC_KILL, KC_TABKILL } kill_ctx_t;
+static lv_obj_t *kill_win = NULL;
+static kill_ctx_t kill_ctx;
+static int kill_host = -1, kill_tab = -1; /* KC_TABKILL: tab tid to close */
+static char kill_sess[SSHM_SESS_LEN];
+static char kill_pending[SSHM_SESS_LEN]; /* session with a kill in flight */
 
 /* prompt state */
 static lv_obj_t *prompt_win = NULL, *prompt_area = NULL;
@@ -337,6 +346,7 @@ static void close_tab(int idx);
 static int find_tab_by_tid(int host, int tid);
 static void set_overlay(bool on);
 static void dd_back_cb(lv_event_t *e);
+static void open_kill_confirm(kill_ctx_t ctx, int host, const char *sess, int tab);
 
 /* ---- tab bar ---- */
 
@@ -355,8 +365,15 @@ static void tab_click_cb(lv_event_t *e)
         return;
     }
     if (sel_tab == idx) {
-        /* close tab: drop it (last tab of a host would drop the SSH conn) */
-        close_tab(idx);
+        /* close tab: tmux sessions ask detach-vs-kill (shell tabs close
+         * silently — nothing remote to kill); last tab of a host drops the
+         * SSH conn via the refcount */
+        if (tabs[idx].tmux) {
+            open_kill_confirm(KC_TABKILL, tabs[idx].host, tabs[idx].sess,
+                              tabs[idx].tid);
+        } else {
+            close_tab(idx);
+        }
     } else {
         activate_tab(idx);
     }
@@ -482,6 +499,7 @@ static void add_tab(int hi, const char *session, int p, bool tmux)
     tabs[n_tabs].tid = next_tid++;
     tabs[n_tabs].pane = p;
     tabs[n_tabs].term = NULL;
+    tabs[n_tabs].tmux = tmux;
     snprintf(tabs[n_tabs].sess, sizeof(tabs[n_tabs].sess), "%s",
              tmux ? session : "shell");
     int cols, rows;
@@ -560,6 +578,7 @@ int ui_sim_split_demo(const char *s0, const char *s1)
         tabs[i].tid = next_tid++;
         tabs[i].pane = q;
         tabs[i].term = NULL;
+        tabs[i].tmux = true; /* demo tabs are named tmux sessions */
         snprintf(tabs[i].sess, sizeof(tabs[i].sess), "%s", q ? s1 : s0);
         int cols, rows;
         term_grid(q, &cols, &rows);
@@ -593,6 +612,26 @@ void ui_sim_set_grid(int idx, int cols, int rows)
         return;
     }
     term_set_grid(tabs[idx].term, cols, rows, term_font(tabs[idx].pane));
+}
+
+/* Sim-only: fill the session list and open the tmux dropdown (host 0, pane 0)
+ * without SSH — renders the session picker incl. the delete buttons. */
+void ui_sim_sessions(const char *const *names, int n)
+{
+    if (n > SSHM_SESS_MAX) {
+        n = SSHM_SESS_MAX;
+    }
+    s_n_sessions = n;
+    for (int i = 0; i < n; i++) {
+        snprintf(s_sessions[i], SSHM_SESS_LEN, "%s", names[i]);
+    }
+    open_tmux_dropdown(0, 0);
+}
+
+/* Sim-only: open the kill-confirm panel over whatever is on screen. */
+void ui_sim_kill_confirm(const char *name)
+{
+    open_kill_confirm(KC_KILL, dd_hi, name ? name : "main", -1);
 }
 
 static void move_tab(int dir)
@@ -746,12 +785,29 @@ static void dd_back_cb(lv_event_t *e)
 
 static void dd_row_sess_cb(lv_event_t *e)
 {
+    /* the row's minus child bubbles its CLICKED up to the row: only act on
+     * a click that landed on the row itself, not on the delete button */
+    if (lv_event_get_target(e) != lv_event_get_current_target(e)) {
+        return;
+    }
     int si = (int)(intptr_t)lv_event_get_user_data(e);
     if (si < 0 || si >= s_n_sessions) {
         return;
     }
     close_dd();
     add_tab(dd_hi, s_sessions[si], dd_pane, true);
+}
+
+static void dd_del_sess_cb(lv_event_t *e)
+{
+    int si = (int)(intptr_t)lv_event_get_user_data(e);
+    if (si < 0 || si >= s_n_sessions) {
+        return;
+    }
+    if (strcmp(s_sessions[si], kill_pending) == 0) {
+        return; /* kill already in flight for this session */
+    }
+    open_kill_confirm(KC_KILL, dd_hi, s_sessions[si], -1);
 }
 
 static void dd_plug_cb(lv_event_t *e)
@@ -870,8 +926,18 @@ static void open_tmux_dropdown(int hi, int p)
         style_row(lv_list_add_btn(list, NULL, "(no tmux sessions)"));
     }
     for (int i = 0; i < s_n_sessions; i++) {
-        lv_obj_t *row = style_row(lv_list_add_btn(list, NULL, s_sessions[i]));
+        lv_obj_t *row = lv_list_add_btn(list, NULL, s_sessions[i]);
+        style_row(row);
+        /* label grows, minus (kill) pinned right — wifi-picker row pattern */
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_all(row, 4, 0);
+        lv_obj_t *lbl = lv_obj_get_child(row, 0);
+        lv_obj_set_flex_grow(lbl, 1);
+        lv_obj_set_style_align(lbl, LV_ALIGN_LEFT_MID, 0);
         lv_obj_add_event_cb(row, dd_row_sess_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_t *del = mk_icon_btn(row, MDI_MINUS, C_BTN, C_FG, dd_del_sess_cb,
+                                    (void *)(intptr_t)i, 4);
+        lv_obj_set_style_bg_opa(del, LV_OPA_TRANSP, 0);
     }
     lv_obj_t *plug = mk_btn(dd_win, "new tmux session", C_BTN, C_ACCENT, dd_plug_cb, NULL);
     lv_obj_set_width(plug, LV_PCT(100));
@@ -961,6 +1027,105 @@ static void open_prompt(int hi, int p)
     lv_obj_set_flex_grow(ok, 1);
     lv_obj_set_flex_grow(no, 1);
     set_overlay(true);
+}
+
+/* ---- session-kill confirm (picker delete + tmux tab-close prompt) ---- */
+
+static void kill_panel_close(void)
+{
+    if (kill_win) {
+        lv_obj_del(kill_win);
+        kill_win = NULL;
+    }
+    /* the dropdown may still be open behind the panel (picker flow) */
+    set_overlay(dd_win != NULL);
+}
+
+static void kill_yes_cb(lv_event_t *e)
+{
+    char sess[SSHM_SESS_LEN];
+    snprintf(sess, sizeof(sess), "%s", kill_sess);
+    int host = kill_host, tab = kill_tab;
+    kill_ctx_t ctx = kill_ctx;
+    kill_panel_close();
+    snprintf(kill_pending, sizeof(kill_pending), "%s", sess);
+    if (ctx == KC_TABKILL) {
+        /* Kill queued FIRST: host_task runs CMD_KILL before CMD_CLOSE, so the
+         * kill still executes when this was the host's last tab (refcount 0
+         * would drop the connection; reversed order loses the kill). */
+        sshm_kill_session(host, sess);
+        int idx = find_tab_by_tid(host, tab);
+        if (idx >= 0) {
+            close_tab(idx);
+        }
+    } else {
+        sshm_kill_session(host, sess);
+    }
+    (void)e;
+}
+
+static void kill_no_cb(lv_event_t *e)
+{
+    int host = kill_host, tab = kill_tab;
+    kill_ctx_t ctx = kill_ctx;
+    kill_panel_close();
+    if (ctx == KC_TABKILL) {
+        int idx = find_tab_by_tid(host, tab);
+        if (idx >= 0) {
+            close_tab(idx); /* detach only: session keeps running */
+        }
+    }
+    (void)e;
+}
+
+/* Esc on either button = the safe action (cancel / detach). */
+static void kill_esc_cb(lv_event_t *e)
+{
+    lv_indev_t *indev = lv_indev_get_act();
+    if (indev && lv_indev_get_key(indev) == LV_KEY_ESC) {
+        kill_no_cb(e);
+    }
+}
+
+static void open_kill_confirm(kill_ctx_t ctx, int host, const char *sess, int tab)
+{
+    kill_panel_close();
+    kill_ctx = ctx;
+    kill_host = host;
+    kill_tab = tab;
+    snprintf(kill_sess, sizeof(kill_sess), "%s", sess);
+    kill_win = make_panel(400, 170);
+    lv_obj_set_flex_flow(kill_win, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_all(kill_win, 8, 0);
+    char msg[SSHM_SESS_LEN + 16];
+    snprintf(msg, sizeof(msg), ctx == KC_KILL ? "kill %s?" : "close %s?", sess);
+    lv_obj_t *lbl = mk_label(kill_win, msg);
+    lv_obj_set_width(lbl, LV_PCT(100));
+    lv_obj_t *spacer = lv_obj_create(kill_win); /* pin button row to bottom */
+    lv_obj_set_flex_grow(spacer, 1);
+    lv_obj_set_style_bg_opa(spacer, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(spacer, 0, 0);
+    lv_obj_set_style_pad_all(spacer, 0, 0);
+    lv_obj_t *row = lv_obj_create(kill_win);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, 44);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_all(row, 0, 0);
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_t *no = mk_btn(row, ctx == KC_KILL ? "Cancel" : "Detach", C_BTN, C_FG,
+                          kill_no_cb, NULL);
+    lv_obj_t *yes = mk_btn(row, ctx == KC_KILL ? "Kill" : "Detach + kill", C_BTN,
+                           C_ACCENT, kill_yes_cb, NULL);
+    lv_obj_set_flex_grow(no, 1);
+    lv_obj_set_flex_grow(yes, 1);
+    lv_obj_add_event_cb(no, kill_esc_cb, LV_EVENT_KEY, NULL);
+    lv_obj_add_event_cb(yes, kill_esc_cb, LV_EVENT_KEY, NULL);
+    set_overlay(true);
+    if (grp) {
+        /* focus the safe default: Detach on the tab prompt, Kill on delete */
+        lv_group_focus_obj(ctx == KC_KILL ? yes : no);
+    }
 }
 
 /* ---- error dialog ---- */
@@ -2118,6 +2283,9 @@ static void handle_event(const sshm_ev_t *ev)
                 close_tab(idx);
             }
             show_error("failed to open tmux session");
+        } else if (ev->err == -10) {
+            kill_pending[0] = '\0';
+            show_error("kill session failed");
         } else {
             if (dd_state == DD_AWAIT && ev->host == dd_hi) {
                 close_dd();
@@ -2163,6 +2331,22 @@ static void handle_event(const sshm_ev_t *ev)
         }
 #endif
         break;
+    case SSHM_KILLED: {
+        kill_pending[0] = '\0';
+        /* a tab attached to the dead session closes (channel is dead anyway) */
+        for (int i = 0; i < n_tabs; i++) {
+            if (tabs[i].host == ev->host && strcmp(tabs[i].sess, ev->sessions[0]) == 0) {
+                close_tab(i);
+                break;
+            }
+        }
+        if (dd_win && dd_state == DD_SESS && ev->host == dd_hi) {
+            /* re-list: the SESSIONS branch redraws via open_tmux_dropdown */
+            dd_state = DD_AWAIT;
+            sshm_list_sessions(dd_hi);
+        }
+        break;
+    }
     default:
         break;
     }

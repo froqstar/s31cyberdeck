@@ -10,7 +10,8 @@
  *   --png FILE   Headless: run --seconds, dump the framebuffer to FILE.ppm,
  *                exit. (Convert to .png with PIL/ImageMagick.)
  *   --selftest   Headless: connect, open a tmux session, run `echo MARKER`,
- *                verify the output comes back, print PASS/FAIL, exit.
+ *                verify the output, then kill the session and verify it is
+ *                gone from `tmux ls`; print PASS/FAIL, exit.
  *
  * Common flags:
  *   --host N        host index (default 0)
@@ -34,7 +35,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef SIM_NO_SDL
 #include <SDL.h>
+#endif
 
 #include "esp_timer.h"
 #include "lvgl.h"
@@ -92,6 +95,12 @@ static int g_accum_len = 0;
 static int g_accum_cap = 0;
 static bool g_connected = false;
 static bool g_tab_open = false;
+/* kill round-trip (selftest): session killed via sshm_kill_session, then the
+ * post-kill listing must NOT contain it anymore */
+static bool g_got_killed = false;
+static bool g_kill_checked = false;
+static bool g_kill_found = false;
+static const char *g_sess_name = NULL;
 
 static void accum_append(const uint8_t *d, int n)
 {
@@ -125,6 +134,18 @@ static void handle_event(sshm_ev_t *ev)
         for (int i = 0; i < ev->n_sessions; i++) {
             fprintf(stderr, "       - %s\n", ev->sessions[i]);
         }
+        if (g_got_killed && !g_kill_checked) {
+            g_kill_checked = true;
+            for (int i = 0; i < ev->n_sessions; i++) {
+                if (g_sess_name && strcmp(ev->sessions[i], g_sess_name) == 0) {
+                    g_kill_found = true;
+                }
+            }
+        }
+        break;
+    case SSHM_KILLED:
+        g_got_killed = true;
+        fprintf(stderr, "[ev] KILLED host %d sess '%s'\n", ev->host, ev->sessions[0]);
         break;
     case SSHM_TAB_OPEN:
         g_tab_open = true;
@@ -165,6 +186,7 @@ static void drain_events(void)
 
 /* ---------- SDL keyboard -> terminal bytes ---------- */
 /* Returns bytes to send (0 = none / handled as scroll). */
+#ifndef SIM_NO_SDL
 static int map_key(SDL_Keycode sym, SDL_Keymod mod, uint8_t *out, term_t *term)
 {
     bool shift = (mod & KMOD_SHIFT) != 0;
@@ -218,6 +240,7 @@ static int map_key(SDL_Keycode sym, SDL_Keymod mod, uint8_t *out, term_t *term)
     }
     return 0;
 }
+#endif /* SIM_NO_SDL */
 
 int main(int argc, char **argv)
 {
@@ -261,6 +284,7 @@ int main(int argc, char **argv)
         }
     }
     g_host = host_idx;
+    g_sess_name = session;
 
     /* Register the sim host — mirrors ml.c filling the runtime host list
      * from the tailnet peer table on the device. */
@@ -311,11 +335,12 @@ int main(int argc, char **argv)
     /* SSH */
     sshm_init();
     if (!feed_text) {
-        sshm_open_tab(host_idx, 0, session, cols, rows);
+        sshm_open_tab(host_idx, 0, session, cols, rows, true);
     }
 
-    /* SDL window (windowed mode only) */
+    /* SDL window (windowed mode only; SIM_NO_SDL builds run headless) */
     bool windowed = (png_path == NULL && !selftest);
+#ifndef SIM_NO_SDL
     SDL_Window *win = NULL;
     SDL_Renderer *ren = NULL;
     SDL_Texture *tex = NULL;
@@ -335,6 +360,7 @@ int main(int argc, char **argv)
             windowed = false;
         }
     }
+#endif
 
     int64_t t0 = esp_timer_get_time();
     long frames = 0;
@@ -343,6 +369,7 @@ int main(int argc, char **argv)
 
     while (g_running) {
         /* windowed input */
+#ifndef SIM_NO_SDL
         if (windowed && win) {
             SDL_Event e;
             while (SDL_PollEvent(&e)) {
@@ -354,6 +381,7 @@ int main(int argc, char **argv)
                 }
             }
         }
+#endif
 
         drain_events();
 
@@ -371,20 +399,32 @@ int main(int argc, char **argv)
                 fprintf(stderr, "selftest: sent '%s'\n", cmd);
             }
             if (g_got_marker) {
-                if (png_path) {
-                    /* linger so the terminal renders the output, then snapshot */
-                    if (linger_until == 0) {
-                        linger_until = esp_timer_get_time() + 2000000;
-                    } else if (esp_timer_get_time() > linger_until) {
-                        dump_ppm(png_path);
-                        fprintf(stderr, "selftest: PASS (echo round-trip) + snapshot\n");
+                /* kill round-trip: kill the session, re-list, assert it is
+                 * gone (exercises sshm_kill_session end to end) */
+                static bool kill_sent = false, list_sent = false;
+                if (!kill_sent) {
+                    kill_sent = true;
+                    sshm_kill_session(host_idx, session);
+                    fprintf(stderr, "selftest: kill sent for '%s'\n", session);
+                } else if (g_got_killed && !list_sent) {
+                    list_sent = true;
+                    sshm_list_sessions(host_idx);
+                    fprintf(stderr, "selftest: re-listing\n");
+                } else if (g_kill_checked) {
+                    bool ok = !g_kill_found;
+                    if (png_path && linger_until == 0) {
+                        /* let the terminal render, then snapshot */
+                        linger_until = esp_timer_get_time() + 1000000;
+                    } else if (!png_path || esp_timer_get_time() > linger_until) {
+                        if (png_path) {
+                            dump_ppm(png_path);
+                        }
+                        fprintf(stderr, "selftest: %s (echo round-trip + kill '%s': %s)\n",
+                                ok ? "PASS" : "FAIL", session,
+                                ok ? "session gone from ls" : "session STILL in ls");
                         selftest_done = true;
                         g_running = false;
                     }
-                } else {
-                    fprintf(stderr, "selftest: PASS (echo round-trip)\n");
-                    selftest_done = true;
-                    g_running = false;
                 }
             } else if (esp_timer_get_time() > selftest_deadline) {
                 fprintf(stderr, "selftest: FAIL (no output)\n");
@@ -419,12 +459,14 @@ int main(int argc, char **argv)
         lv_timer_handler();
         frames++;
 
+#ifndef SIM_NO_SDL
         if (windowed && tex) {
             SDL_UpdateTexture(tex, NULL, g_fb, SCREEN_W * 4);
             SDL_RenderClear(ren);
             SDL_RenderCopy(ren, tex, NULL, NULL);
             SDL_RenderPresent(ren);
         }
+#endif
 
         if (png_path && !png_done && !selftest && !cmd_run && frames >= 40) {
             dump_ppm(png_path);

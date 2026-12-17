@@ -55,7 +55,10 @@ Single view (1024×600)              Split view (2× 512×600)
 
 ### 3.3 Tab behaviour
 - Click **inactive tab** → it becomes the pane's active view.
-- Click **active tab** → **closes the tab** = detach/close that tmux channel (terminal gone).
+- Click **active tab** → **closes the tab**: tmux tabs open a confirm panel —
+  **Detach** (default, Esc) keeps the session running, **Detach + kill** also
+  runs `tmux kill-session` (queued before the channel close, so the kill
+  survives a last-tab disconnect); plain shell tabs close silently.
 - In split mode only **one tab at a time** is active (green) across both panes: clicking a tab in the other pane deactivates the previously active one, so clicking it again **re-selects** it instead of closing it. Each pane keeps showing its own tab until another tab is picked in that pane.
 - When the **last tab of a host** closes (across all panes) → the SSH connection to that host is dropped. While ≥1 tab remains, the connection stays.
 
@@ -66,7 +69,7 @@ Single view (1024×600)              Split view (2× 512×600)
 
 ### 3.5 Keyboard
 - Physical UART keyboard → LVGL `lv_group` focus routing for interactive elements (dropdown rows, tabs, buttons, the tmux-name prompt, the WiFi password field). UART wire format = 8-byte USB HID boot report (README → Keyboard); deck decodes reports to key events. No credential input — hosts are discovered from the tailnet peer table at runtime and the deck signs in with its own on-device SSH key (§3.8); the only text prompts are the new-tmux-session name and the WiFi password.
-- **Future: shortcuts for tab close/switch/split toggle; delete tmux session** from the tmux session picker (`tmux kill-session`); **non-tmux (plain) SSH sessions** alongside tmux views; **terminal scrollback** (key wiring Shift+↑/↓/PgUp/PgDn exists; `term_scroll` is a no-op until implemented). (Brightness control shipped: top-bar −/+ buttons, LEDC duty, NVS-persisted; CPU/RAM load in the top bar.)
+- **Future: shortcuts for tab close/switch/split toggle**; **non-tmux (plain) SSH sessions** alongside tmux views; **terminal scrollback** (key wiring Shift+↑/↓/PgUp/PgDn exists; `term_scroll` is a no-op until implemented). (Shipped: delete tmux session from the picker + detach-vs-kill prompt on tmux tab close (§3.3); brightness control top-bar −/+ buttons, LEDC duty, NVS-persisted; CPU/RAM load in the top bar.)
 
 ### 3.6 WiFi picker (click on the WiFi symbol)
 - Dialog lists the scanned networks. Known networks show a **minus** button at the right → forget (drops the network from the known list; dialog reopens with the updated list).
@@ -100,7 +103,8 @@ Single view (1024×600)              Split view (2× 512×600)
 | Tab click (switch/close) | `lv_button` `LV_EVENT_CLICKED` | Active → close tab (+ refcount logic); inactive → activate. |
 | Plus button | `lv_button` + icon | MDI `plus` glyph (§2), white, transparent background, vertically centered in the bar. Rightmost; hidden when bar is full. |
 | Split toggle | `lv_button` in top bar (left) | MDI `view-split-vertical` glyph (§2) — vertical divider reads as left/right panes. |
-| Host / tmux dropdown | `lv_window` + `lv_list` | v9 `lv_window` = floating modal panel; `lv_list` gives scrollable rows (`lv_list_btn`), no list border. Content swaps: host list → tmux session list after connect. Empty host list → centered hint labels instead of an empty list (§3.2). Tmux list: header row = back arrow (returns to host picker) + host-name label; bottom button reads `new tmux session`. |
+| Host / tmux dropdown | `lv_window` + `lv_list` | v9 `lv_window` = floating modal panel; `lv_list` gives scrollable rows (`lv_list_btn`), no list border. Content swaps: host list → tmux session list after connect. Empty host list → centered hint labels instead of an empty list (§3.2). Tmux list: header row = back arrow (returns to host picker) + host-name label; session rows carry a **minus** button (kill session, confirm panel first); bottom button reads `new tmux session`. |
+| Kill confirm | `lv_obj` panel + Detach/Kill buttons | Shared by picker delete ("kill NAME?" → Kill/Cancel) and tmux tab close ("close NAME?" → Detach default / Detach + kill); Esc = safe action. |
 | Plug (new tmux session) | `lv_button` (plug icon) + name prompt (`lv_textarea` in `lv_window`) | Bottom row of the dropdown → small prompt; name typed via physical keyboard (`lv_group` focus), Enter = create, Esc = cancel. **No** `lv_keyboard` (that's the touch keypad). |
 | Connection status | small `lv_label` | "connecting…", host state in dropdown header or on tabs. |
 | Errors | `lv_message_box` | SSH failure, `tmux ls` failure. |
