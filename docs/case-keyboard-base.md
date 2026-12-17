@@ -5,6 +5,10 @@ Display/compute enclosure is a separate part — see `case-display-lid.md` (rev 
 2026-12-13). Model: `case/keyboard_base_gen.py`
 (one Python generator → solidcraft JSON steps → `case/out/*.stl`). Never hand-edit the JSON.
 
+> **Rev 4 (2026-12-17):** redesign underway — two-material split, TPU frame (~5 mm) + PETG
+> panels with M3 heat-set inserts. Spec: `case-rev4-frame-panels.md`. This doc describes the
+> rev-e model below.
+
 ## Component inputs (sourced)
 
 | Component | Dimension | Value | Source |
@@ -30,7 +34,8 @@ cell envelope Ø18.5 × 65.2 (**unprotected flat-top cells only** — protected 
 ## Key grid
 
 - 14 × 5 ortholinear, 19.05 mm pitch, layout per `docs/design.md` rev 2 (2026-12-09):
-  62 keys + 8 blank cells (row 3 col 14; row 5 cols 3–6 and 9–11). Blank cells stay SOLID.
+  63 keys + 7 blank cells (row 3 col 14; row 5 cols 4–6 and 9–11). Blank cells stay SOLID.
+  (2026-12-17: row 5 col 3 filled with LAlt — modifier cluster Ctrl/LSup/LAlt.)
 - **Orientation (2026-12-12):** row 5 (split spacebar) is the FRONT row at the palm rest;
   row 1 (number row, continuous 14 keys) is the REAR row. (First build had this flipped.)
 - Switches snap into the grid plate from above (plate-mount style): top 1.5 mm carries the
@@ -40,7 +45,7 @@ cell envelope Ø18.5 × 65.2 (**unprotected flat-top cells only** — protected 
 - Under the grid: switch housings reach 5.0 mm below plate top, uncut pins 8.3 mm. Interior
   below the plate = 9.3 mm (floor −12.3 → plate underside −3): pins occupy −8.3…−3, leaving
   **4.0 mm wire clearance** (`WIRE_CLEAR`) for the 124 hand-soldered joints + fan-out
-  (62 × 2 pins; 14 cols + 5 rows + UART TX = 20 RP2040 GPIO). Raise `WIRE_CLEAR` for more room.
+  (63 × 2 pins; 14 cols + 5 rows + UART TX = 20 RP2040 GPIO). Raise `WIRE_CLEAR` for more room.
 
 ## Recessed keys (rev 2 — replaces the old raised rim)
 

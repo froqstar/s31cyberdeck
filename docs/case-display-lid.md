@@ -1,5 +1,9 @@
 # Display top lid — requirements & model
 
+> **Rev 4 (2026-12-17):** redesign underway — two-material split, TPU frame (~5 mm) + PETG
+> panels with M3 heat-set inserts. Spec: `case-rev4-frame-panels.md`. This doc describes the
+> rev-3 model below.
+
 Part 2 of the deck enclosure: the clamshell screen half. Model: `case/display_lid_gen.py`
 (one Python generator → solidcraft JSON steps → `case/out/display_lid.stl`). Never hand-edit
 the JSON. Companion to `case-keyboard-base.md` (part 1); coordinates are the **base

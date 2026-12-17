@@ -100,7 +100,7 @@ HINGE_HOLE_D   = 10.0                         # pilot depth (blind)
 NECK_CHAMFER   = 10.0                         # neck rear-top relief -> wide tilt-back
 
 LID_T = 5.0
-BLANKS = {(2, 13), (4, 2), (4, 3), (4, 4), (4, 5), (4, 8), (4, 9), (4, 10)}
+BLANKS = {(2, 13), (4, 3), (4, 4), (4, 5), (4, 8), (4, 9), (4, 10)}  # (r,c) 0-based; r4 c2 = LAlt since 2026-12-17
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")
 
