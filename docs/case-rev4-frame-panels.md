@@ -63,12 +63,11 @@ and wiring compartment (left) cut through the top; TopPanel / BottomPanelL (PETG
 trimmed clear of the arm zone. USB host port in the left wall; wire channel through the
 partition at the connector band.
 
-## Build status (2026-12-17, rev 9)
+## Build status (2026-12-17, rev 11)
 
-Rebuilt after round-8: `case/cyberdeck-rev4.sc` — Frame (405.9 cm³ with the key floor pad
-to Z −6.3), GridPlate (45.7, Z 1…4), BottomPanel (187.2), LidFrame (147.7, Z 11.5…28),
-TopPanel (102.1), BottomPanelL (39.7). Grid screws M3×8. All closed,
-`inspect.interference` 0.
+Well open through (no key floor): `case/cyberdeck-rev4.sc` — Frame (251.6 cm³),
+GridPlate (45.7, Z 1…4), BottomPanel (187.2), LidFrame (147.7), TopPanel (102.1),
+BottomPanelL (39.7). All closed, `inspect.interference` 0.
 
 ## Corrections (2026-12-17, user review of the first rev-4 build)
 
@@ -175,6 +174,23 @@ TopPanel (102.1), BottomPanelL (39.7). Grid screws M3×8. All closed,
    through the base top.
 
 (Rounds 6 and 7 already documented above.)
+
+## Corrections round 9 (2026-12-17, user review of rev-4 build 9)
+
+1. **No floating pad**: the key floor is the original slab — well cut now stops at
+   Z −6.3 (floor −12.3…−6.3 stays); the separate pad body is gone.
+2. **Grid pilots end below the top**: Z 4…10 (depth 6) → 1 mm wall to the base top;
+   M3×8 tip Z 9 stays inside. No holes in the base top.
+3. **Rear bottom-panel screws to the back**: (±135.35, **55.625**) — counterbore edge
+   58.875, 0.55 inside the panel edge (59.425); pilots land in solid floor behind the
+   well, not in the thin well-corner strip.
+
+## Corrections round 10 (2026-12-17, user review of rev-4 build 10)
+
+**Key floor removed entirely** (supersedes rounds 8-9 floor): the well is open
+top-to-bottom (Z −12.3…11) — see-through with plates removed. Pin tips at Z −4.3 leave
+8 mm to the bottom-panel top (≥ the 2 mm soldering clearance, nothing in the way).
+Frame 251.6 cm³, interference 0.
 
 ## Open
 
