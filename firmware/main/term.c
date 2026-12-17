@@ -221,6 +221,7 @@ static void put_char(term_t *t, uint16_t ch)
 {
     ch = glyph_sub(ch);
     cell_t *s = screen(t);
+    int oy = t->cy; /* cursor leaves this row on a deferred wrap: repaint it */
     if (t->wrap_pending) { /* deferred wrap from the previous last-col char */
         t->wrap_pending = false;
         t->cx = 0;
@@ -230,7 +231,7 @@ static void put_char(term_t *t, uint16_t ch)
             t->cy = t->bottom;
         }
     }
-    mark_dirty(t, t->cy, t->cy);
+    mark_dirty(t, oy, t->cy);
     s[t->cy * t->cols + t->cx] =
         (cell_t){.ch = ch, .fg = t->pen_fg, .bg = t->pen_bg, .attr = t->pen_attr};
     t->cx++;
@@ -240,11 +241,13 @@ static void put_char(term_t *t, uint16_t ch)
 static void line_feed(term_t *t)
 {
     t->wrap_pending = false; /* \n cancels a pending wrap (moves one line only) */
+    int oy = t->cy;
     t->cy++;
     if (t->cy > t->bottom) {
         scroll_up(t, t->top, t->bottom, 1);
         t->cy = t->bottom;
     }
+    mark_dirty(t, oy, t->cy); /* cursor row changed (scroll marks the band) */
 }
 
 /* ---------- SGR ---------- */
@@ -536,16 +539,29 @@ void term_feed(term_t *t, const uint8_t *data, int len)
             if (b == 0x1b) {
                 st = ST_ESC;
             } else if (b == '\r') {
-                t->cx = 0;
                 t->wrap_pending = false;
+                if (t->cx != 0) {
+                    t->cx = 0;
+                    mark_dirty(t, t->cy, t->cy); /* cursor moved: repaint row */
+                }
             } else if (b == '\n') {
                 line_feed(t);
             } else if (b == 0x08) {
-                if (t->cx > 0) t->cx--;
+                /* bash/readline answers left-arrow with BS: the cursor moves
+                 * without any cell write — the row must be marked dirty or the
+                 * cursor stays visually frozen until the next write redraws */
+                if (t->cx > 0) {
+                    t->cx--;
+                    mark_dirty(t, t->cy, t->cy);
+                }
             } else if (b == '\t') {
                 t->wrap_pending = false;
-                t->cx = (t->cx + 8) & ~7;
-                if (t->cx >= t->cols) t->cx = t->cols - 1;
+                int nx = (t->cx + 8) & ~7;
+                if (nx >= t->cols) nx = t->cols - 1;
+                if (nx != t->cx) {
+                    t->cx = nx;
+                    mark_dirty(t, t->cy, t->cy);
+                }
             } else if (b >= 0x20 && b <= 0x7e) {
                 put_char(t, b);
             } else if (b >= 0xc2 && b <= 0xf7) {

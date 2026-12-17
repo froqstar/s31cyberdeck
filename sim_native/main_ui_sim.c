@@ -147,6 +147,8 @@ int main(int argc, char **argv)
     const char *feed0 = NULL, *feed1 = NULL;
     const char *grid0 = NULL; /* "128x36": force tab 0's grid before feeding */
     const char *grid1 = NULL; /* same for tab 1 */
+    const char *steps_file = NULL; /* hex-per-line cursor/redraw repro */
+    const char *steps_out = "/tmp/opencode/kbdstep";
     bool dump0 = false;
     bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
     bool show_dd = false;
@@ -170,10 +172,12 @@ int main(int argc, char **argv)
         {"grid0",   required_argument, 0, 'G'},
         {"grid1",   required_argument, 0, 'H'},
         {"dump0",   no_argument,       0, 'X'},
+        {"steps",   required_argument, 0, 'i'},
+        {"steps-out", required_argument, 0, 'I'},
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:f:g:G:H:X", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:f:g:G:H:X:i:I:", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -193,6 +197,8 @@ int main(int argc, char **argv)
         case 'G': grid0 = optarg; break;
         case 'H': grid1 = optarg; break;
         case 'X': dump0 = true; break;
+        case 'i': steps_file = optarg; break;
+        case 'I': steps_out = optarg; break;
         }
     }
 
@@ -254,6 +260,77 @@ int main(int argc, char **argv)
             }
             sshm_set_hosts(hs, hn);
         }
+    }
+
+    /* Cursor/redraw repro: each line = one hex-encoded VT feed into tab 0;
+     * after each feed render + dump one PPM (diff consecutive frames to see
+     * whether a pure cursor move repaints) + term state to stderr. */
+    if (steps_file) {
+        seconds = 0; /* skip the timed loop; steps are the whole run */
+        /* Past the lock screen first (prov stored a password): type it +
+         * Enter through the kbd queue, let the indev poll consume them. */
+        if (prov_password()[0] != '\0') {
+            for (const char *p = prov_password(); *p; p++) {
+                send_key((uint32_t)(unsigned char)*p);
+            }
+            send_key(LV_KEY_ENTER);
+            for (int i = 0; i < 300 && ui_lock_active(); i++) {
+                usleep(6000);
+                lv_timer_handler();
+            }
+            fprintf(stderr, "lock after unlock keys: %d\n", (int)ui_lock_active());
+        }
+        if (lvgl_display_lock(100)) {
+            ui_sim_split_demo("main", "main");
+            if (grid0) {
+                int c, r;
+                if (sscanf(grid0, "%dx%d", &c, &r) == 2) {
+                    ui_sim_set_grid(0, c, r);
+                }
+            }
+            lv_refr_now(g_disp); /* settle layout: term is 100% of termbox */
+            lvgl_display_unlock();
+        }
+        term_t *t = ui_sim_tab_term(0);
+        if (!t) {
+            fprintf(stderr, "steps: no tab 0\n");
+            return 1;
+        }
+        FILE *sf = fopen(steps_file, "r");
+        if (!t || !sf) {
+            fprintf(stderr, "steps: tab0=%p file=%s\n", (void *)t,
+                    sf ? "ok" : "missing");
+            return 1;
+        }
+        char line[512];
+        int step = 0;
+        while (fgets(line, sizeof line, sf)) {
+            uint8_t buf[512];
+            int n = 0;
+            char *tok = strtok(line, " \t\r\n");
+            while (tok && *tok != '#') {
+                if (n < (int)sizeof buf) {
+                    buf[n++] = (uint8_t)strtoul(tok, NULL, 16);
+                }
+                tok = strtok(NULL, " \t\r\n");
+            }
+            if (lvgl_display_lock(100)) {
+                term_feed(t, buf, n);
+                /* loop-style refresh: lv_timer_handler throttles to the
+                 * refr period, so let the real-time tick advance */
+                for (int i = 0; i < 8; i++) {
+                    usleep(6000);
+                    lv_timer_handler();
+                }
+                term_debug(t);
+                char path[160];
+                snprintf(path, sizeof path, "%s%02d.ppm", steps_out, step);
+                dump_ppm(path);
+                lvgl_display_unlock();
+            }
+            step++;
+        }
+        fclose(sf);
     }
 
     int64_t t0 = esp_timer_get_time();
