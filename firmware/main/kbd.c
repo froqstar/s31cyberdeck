@@ -90,8 +90,8 @@ static bool s_have_prev;
 static SemaphoreHandle_t s_dec_mutex;
 
 /* Decoded actions of one report, dispatched AFTER s_dec_mutex is released —
- * the callbacks (LVGL key queue, term/scroll cbs taking the display lock)
- * must not block the producer task (USB HID driver / UART). */
+ * the callbacks (LVGL key queue, term/scroll cbs) must not block the producer
+ * task (USB HID driver / UART). */
 typedef struct {
     enum { ACT_KEY, ACT_TERM, ACT_SCROLL } kind;
     uint32_t key;          /* ACT_KEY */

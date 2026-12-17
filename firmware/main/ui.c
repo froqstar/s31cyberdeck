@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "microlink.h"
@@ -81,6 +82,33 @@ static int sel_tab = -1;             /* single selected (green) tab across both
 static bool split_mode = false;
 static int cur_pane = 0;
 static int next_tid = 1;
+
+/* Keyboard routing snapshot: host/tab that terminal-mode keystrokes go to.
+ * Mutated by route_update() from the UI event handlers (under the display
+ * lock, microseconds) and read by kbd_term_cb on the kbd/USB task. The kbd
+ * path must NOT take the display lock: btop render bursts hold it far longer
+ * than any sane wait, and a dropped keystroke never re-fires (the HID report
+ * diff only emits transitions — a held key stays held). */
+static SemaphoreHandle_t s_route_mutex;
+static struct {
+    int host;
+    int tid;
+} s_route = {-1, -1};
+
+static void route_update(void)
+{
+    int p = cur_pane;
+    int idx = active_tab[p];
+    int host = -1, tid = -1;
+    if (idx >= 0 && idx < n_tabs) {
+        host = tabs[idx].host;
+        tid = tabs[idx].tid;
+    }
+    xSemaphoreTake(s_route_mutex, portMAX_DELAY);
+    s_route.host = host;
+    s_route.tid = tid;
+    xSemaphoreGive(s_route_mutex);
+}
 
 static lv_obj_t *root, *topbar, *content;
 static lv_obj_t *pane[2], *termbox[2], *bar[2], *pane_line[2];
@@ -315,6 +343,7 @@ static void dd_back_cb(lv_event_t *e);
 static void plus_click_cb(lv_event_t *e)
 {
     cur_pane = (int)(intptr_t)lv_event_get_user_data(e);
+    route_update();
     update_active_pane();
     open_host_dropdown(cur_pane);
 }
@@ -383,6 +412,7 @@ static void activate_tab(int idx)
     int p = tabs[idx].pane;
     cur_pane = p;
     active_tab[p] = idx;
+    route_update();
     sel_tab = idx;
     rebuild_bar(0);
     rebuild_bar(1);
@@ -409,6 +439,7 @@ static void close_tab(int idx)
             active_tab[q]--;
         }
     }
+    route_update();
     if (sel_tab == idx) {
         sel_tab = -1;
     } else if (sel_tab > idx) {
@@ -485,6 +516,7 @@ static void split_toggle_cb(lv_event_t *e)
     }
     active_tab[1] = -1;
     sel_tab = active_tab[0];
+    route_update();
     if (split_mode) {
         lv_obj_clear_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -538,6 +570,7 @@ int ui_sim_split_demo(const char *s0, const char *s1)
     active_tab[1] = (n_tabs > 1) ? 1 : -1;
     sel_tab = (n_tabs > 0) ? 0 : -1;
     cur_pane = 0;
+    route_update();
     rebuild_bar(0);
     rebuild_bar(1);
     show_term(0);
@@ -611,6 +644,7 @@ static void move_tab(int dir)
     active_tab[1 - p] = n_tabs - 1;
     sel_tab = n_tabs - 1;
     cur_pane = 1 - p;
+    route_update();
     rebuild_bar(0);
     rebuild_bar(1);
     show_term(0);
@@ -2237,22 +2271,16 @@ static void ui_task(void *arg)
 /* keyboard terminal bytes → active tab */
 static void kbd_term_cb(const uint8_t *data, int len)
 {
-    /* Runs on the kbd/USB task: snapshot the active tab under the display
-     * lock (ui_task + adapter callbacks mutate it there), then queue the
-     * input (sshmgr queues are thread-safe). */
-    if (!lvgl_display_lock(100)) {
-        ESP_LOGW("ui", "kbd input dropped (display lock busy)");
-        return;
-    }
-    int p = cur_pane;
-    int idx = active_tab[p];
-    int host = -1, tid = -1;
-    if (idx >= 0 && idx < n_tabs) {
-        host = tabs[idx].host;
-        tid = tabs[idx].tid;
-    }
-    lvgl_display_unlock();
-    if (host < 0) {
+    /* Runs on the kbd/USB task: copy the route under s_route_mutex — held
+     * microseconds by UI event handlers, never during rendering. No display
+     * lock here: render bursts (btop) hold it long past any sane kbd wait,
+     * and a dropped keystroke never re-fires. sshmgr's queue is thread-safe. */
+    int host, tid;
+    xSemaphoreTake(s_route_mutex, portMAX_DELAY);
+    host = s_route.host;
+    tid = s_route.tid;
+    xSemaphoreGive(s_route_mutex);
+    if (host < 0 || tid < 0) {
         return;
     }
     sshm_send_input(host, tid, data, len);
@@ -2284,6 +2312,7 @@ void ui_init(void)
         ESP_LOGE("ui", "display lock failed at init — UI not built");
         return;
     }
+    s_route_mutex = xSemaphoreCreateMutex();
     grp = lv_group_create();
     lv_group_set_default(grp);
 
