@@ -3,6 +3,11 @@
  * ESP32-S31 WiFi is NATIVE in IDF 6.1 (soc_caps: SOC_WIFI_SUPPORTED=y; the
  * project README's "ESP-Hosted RCP on hart 0" note is inaccurate — verified
  * against the set-target sdkconfig of this IDF). Standard esp_wifi API.
+ *
+ * Connect strategy: boot connects directly to the last-connected known
+ * network (no scan). After a drop, retry scans first and connects to the
+ * strongest-RSSI known network in range; fallback: last-connected, then
+ * index 0 (covers hidden SSIDs the scan cannot see).
  */
 
 #include <limits.h>
@@ -29,6 +34,7 @@ static const char *TAG = "net";
 #define PW_MAX      64
 #define SCAN_MAX    24
 #define RETRY_MS    3000
+#define SCAN_WD_MS  6000 /* watchdog: retry scan produced no SCAN_DONE */
 
 /* Bounded copy (no snprintf format-truncation warnings). */
 static void copy_str(char *dst, size_t cap, const char *src)
@@ -57,6 +63,11 @@ static struct {
 static int s_scan_n = 0;
 /* Guards s_scan/s_scan_n (written on the sys_evt task, read by ui_task). */
 static SemaphoreHandle_t s_scan_lock;
+
+static char s_last_ssid[SSID_MAX + 1] = ""; /* last-connected ssid (NVS "last") */
+static bool s_retry_scan = false;           /* retry scan in flight */
+static esp_timer_handle_t s_retry_timer;
+static esp_timer_handle_t s_scan_wd;
 
 static bool s_connected = false;
 static bool s_associated = false; /* L2 association (may precede GOT_IP) */
@@ -88,6 +99,7 @@ static void known_load(void)
         snprintf(key, sizeof(key), "p%d", i);
         nvs_get_str(h, key, s_known[i].pw, &(size_t){PW_MAX + 1});
     }
+    nvs_get_str(h, "last", s_last_ssid, &(size_t){sizeof(s_last_ssid)});
     nvs_close(h);
 }
 
@@ -114,6 +126,22 @@ static void known_store(void)
     nvs_close(h);
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "known networks not persisted: %s", esp_err_to_name(e));
+    }
+}
+
+static void last_store(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("netkn", NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    esp_err_t e = nvs_set_str(h, "last", s_last_ssid);
+    if (e == ESP_OK) {
+        e = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "last ssid not persisted: %s", esp_err_to_name(e));
     }
 }
 
@@ -161,6 +189,9 @@ void net_forget(int idx)
     if (idx < 0 || idx >= s_known_n) {
         return;
     }
+    if (strcmp(s_known[idx].ssid, s_last_ssid) == 0) {
+        s_last_ssid[0] = '\0';
+    }
     memmove(&s_known[idx], &s_known[idx + 1], (s_known_n - idx - 1) * sizeof(known_t));
     s_known_n--;
     known_store();
@@ -168,17 +199,58 @@ void net_forget(int idx)
 
 /* ---------- WiFi ---------- */
 
-static esp_err_t wifi_apply_config(void)
+static esp_err_t wifi_apply_config_idx(int idx)
 {
     wifi_config_t wc = {0};
     const char *ssid = "", *pw = "";
-    if (s_known_n > 0) {
-        ssid = s_known[0].ssid;
-        pw = s_known[0].pw;
+    if (idx >= 0 && idx < s_known_n) {
+        ssid = s_known[idx].ssid;
+        pw = s_known[idx].pw;
     }
     copy_str((char *)wc.sta.ssid, sizeof(wc.sta.ssid), ssid);
     copy_str((char *)wc.sta.password, sizeof(wc.sta.password), pw);
     return esp_wifi_set_config(WIFI_IF_STA, &wc);
+}
+
+/* Last-connected network, else the first stored one. */
+static int wifi_default_idx(void)
+{
+    int i = known_find(s_last_ssid);
+    return i >= 0 ? i : 0;
+}
+
+static esp_err_t wifi_apply_config_default(void)
+{
+    return wifi_apply_config_idx(wifi_default_idx());
+}
+
+/* Strongest-RSSI scan entry that is a known network; -1 if none.
+ * Callers hold s_scan_lock (s_scan is read under it). */
+static int retry_best_known(void)
+{
+    int best = -1;
+    int best_rssi = INT_MIN;
+    for (int i = 0; i < s_scan_n; i++) {
+        int k = known_find(s_scan[i].ssid);
+        if (k >= 0 && s_scan[i].rssi > best_rssi) {
+            best_rssi = s_scan[i].rssi;
+            best = k;
+        }
+    }
+    return best;
+}
+
+static void retry_connect(int idx)
+{
+    if (idx < 0) {
+        idx = wifi_default_idx();
+    }
+    if (wifi_apply_config_idx(idx) == ESP_OK) {
+        esp_err_t e = esp_wifi_connect();
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "retry connect failed: %s", esp_err_to_name(e));
+        }
+    }
 }
 
 static void wifi_connect_first(void)
@@ -187,8 +259,11 @@ static void wifi_connect_first(void)
         ESP_LOGW(TAG, "no known network configured; idle");
         return;
     }
+    int idx = wifi_default_idx();
     esp_err_t err = esp_wifi_connect();
-    ESP_LOGI(TAG, "connect (first known): %s", esp_err_to_name(err));
+    ESP_LOGI(TAG, "connect (%s): %s",
+             (idx >= 0 && idx < s_known_n) ? s_known[idx].ssid : "?",
+             esp_err_to_name(err));
 }
 
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -201,6 +276,10 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         if (esp_wifi_sta_get_ap_info(&info) == ESP_OK) {
             snprintf(s_cur_ssid, sizeof(s_cur_ssid), "%s", (const char *)info.ssid);
             s_cur_rssi = info.rssi;
+        }
+        if (s_cur_ssid[0] != '\0' && strcmp(s_cur_ssid, s_last_ssid) != 0) {
+            copy_str(s_last_ssid, sizeof(s_last_ssid), s_cur_ssid);
+            last_store();
         }
         ESP_LOGI(TAG, "connected: %s (%d dBm)", s_cur_ssid, s_cur_rssi);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
@@ -231,17 +310,30 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             }
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        bool do_retry = s_retry_scan;
+        if (do_retry) {
+            s_retry_scan = false;
+            esp_timer_stop(s_scan_wd);
+        }
         uint16_t num = 0;
         if (esp_wifi_scan_get_ap_num(&num) != ESP_OK || num == 0) {
+            if (do_retry) {
+                ESP_LOGI(TAG, "retry: scan empty; fallback connect");
+                retry_connect(-1);
+            }
             return;
         }
         wifi_ap_record_t results[SCAN_MAX];
         uint16_t got = SCAN_MAX;
         if (esp_wifi_scan_get_ap_records(&got, results) != ESP_OK) {
+            if (do_retry) {
+                retry_connect(-1);
+            }
             return;
         }
         /* Fill entries first, publish the count last: readers copy under
          * s_scan_lock, so they never see a count ahead of its entries. */
+        int retry_idx = -1;
         xSemaphoreTake(s_scan_lock, portMAX_DELAY);
         for (int i = 0; i < got; i++) {
             snprintf(s_scan[i].ssid, sizeof(s_scan[i].ssid), "%s", (const char *)results[i].ssid);
@@ -249,9 +341,31 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             s_scan[i].known = known_find(s_scan[i].ssid) >= 0;
         }
         s_scan_n = got;
+        if (do_retry) {
+            retry_idx = retry_best_known();
+        }
         xSemaphoreGive(s_scan_lock);
         ESP_LOGI(TAG, "scan: %d networks", s_scan_n);
+        if (do_retry) {
+            if (retry_idx >= 0) {
+                ESP_LOGI(TAG, "retry: scan match %s", s_known[retry_idx].ssid);
+            } else {
+                ESP_LOGI(TAG, "retry: no known net in scan; fallback");
+            }
+            retry_connect(retry_idx);
+        }
     }
+}
+
+static void on_scan_watchdog(void *arg)
+{
+    (void)arg;
+    if (!s_retry_scan) {
+        return; /* scan completed and already reconnected */
+    }
+    s_retry_scan = false;
+    ESP_LOGW(TAG, "retry scan timed out; fallback connect");
+    retry_connect(-1);
 }
 
 static void on_retry_timer(void *arg)
@@ -260,13 +374,22 @@ static void on_retry_timer(void *arg)
     if (s_associated) {
         return; /* already reconnected (net_connect raced this retry) */
     }
-    esp_err_t e = wifi_apply_config();
-    if (e == ESP_OK) {
-        e = esp_wifi_connect();
+    if (s_known_n == 0) {
+        ESP_LOGW(TAG, "no known network configured; idle");
+        return;
     }
-    if (e != ESP_OK) {
-        ESP_LOGW(TAG, "retry connect failed: %s", esp_err_to_name(e));
+    wifi_scan_config_t sc = {
+        .ssid = NULL,
+        .bssid = NULL,
+        .channel = 0,
+        .show_hidden = false,
+    };
+    if (esp_wifi_scan_start(&sc, false) == ESP_OK) {
+        s_retry_scan = true;
+        esp_timer_start_once(s_scan_wd, SCAN_WD_MS * 1000);
+        return;
     }
+    retry_connect(-1); /* scan unavailable (e.g. mid-associate): direct */
 }
 
 esp_err_t net_init(void)
@@ -292,20 +415,24 @@ esp_err_t net_init(void)
     wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_RETURN_ON_ERROR(esp_wifi_init(&wcfg), TAG, "wifi init");
 
-    static esp_timer_handle_t retry_timer;
     esp_timer_create_args_t ta = {
         .callback = on_retry_timer,
         .name = "wifi_retry",
     };
-    ESP_RETURN_ON_ERROR(esp_timer_create(&ta, &retry_timer), TAG, "timer");
+    ESP_RETURN_ON_ERROR(esp_timer_create(&ta, &s_retry_timer), TAG, "timer");
+    esp_timer_create_args_t wa = {
+        .callback = on_scan_watchdog,
+        .name = "wifi_scan_wd",
+    };
+    ESP_RETURN_ON_ERROR(esp_timer_create(&wa, &s_scan_wd), TAG, "timer");
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, retry_timer, NULL));
+        WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, s_retry_timer, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        IP_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, retry_timer, NULL));
+        IP_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, s_retry_timer, NULL));
 
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "mode");
-    ESP_RETURN_ON_ERROR(wifi_apply_config(), TAG, "config");
+    ESP_RETURN_ON_ERROR(wifi_apply_config_default(), TAG, "config");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start");
 
     /* Battery ADC (optional). */
@@ -389,6 +516,7 @@ void net_current_ip(char *buf, int len)
 
 esp_err_t net_connect(const char *ssid, const char *pass)
 {
+    s_retry_scan = false; /* user pick wins over a pending retry scan */
     known_add_or_update(ssid, pass);
     wifi_config_t wc = {0};
     snprintf((char *)wc.sta.ssid, sizeof(wc.sta.ssid), "%s", ssid);
