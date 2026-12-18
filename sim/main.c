@@ -491,7 +491,8 @@ static void open_wifi_dialog(void) {
         lv_obj_t *nm = mk_label(row, NETS[i].name);
         lv_obj_set_flex_grow(nm, 1);
         lv_obj_set_style_align(nm, LV_ALIGN_LEFT_MID, 0);
-        lv_obj_add_event_cb(nm, wifi_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, wifi_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         if (NETS[i].known) {
             lv_obj_t *del = mk_icon_btn(row, MDI_MINUS, C_BTN, C_FG,
                                         wifi_forget_cb, (void *)(intptr_t)i, 4);

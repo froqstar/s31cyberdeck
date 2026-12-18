@@ -1844,7 +1844,10 @@ static void rebuild_wifi_list(void)
         lv_obj_t *nm = mk_label(row, s_scan_ssids[i]);
         lv_obj_set_flex_grow(nm, 1);
         lv_obj_set_style_align(nm, LV_ALIGN_LEFT_MID, 0);
-        lv_obj_add_event_cb(nm, wifi_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        /* Row carries the click (plain lv_obj/label are not clickable);
+         * the minus button child takes precedence where it overlaps. */
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, wifi_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         if (s_scan_known[i]) {
             lv_obj_t *del =
                 mk_icon_btn(row, MDI_MINUS, C_BTN, C_FG, wifi_forget_cb, (void *)(intptr_t)i, 4);
