@@ -192,13 +192,82 @@ top-to-bottom (Z −12.3…11) — see-through with plates removed. Pin tips at 
 8 mm to the bottom-panel top (≥ the 2 mm soldering clearance, nothing in the way).
 Frame 251.6 cm³, interference 0.
 
+## Display retention + lid thickening (2026-12-18)
+
+Structure diagram is correct (`vendor/JC1060F570C_I_W_Y.pdf`): overall stack **20.38**
+(16.38 body + connectors), module holes 4× Ø2.00 **threaded** — screws go straight into the
+module, no heat-set inserts.
+
+- **Lid thickened +7.5:** LidFrame slab Z 11.5…**35.5** (was …28); TopPanel seat + body
+  **32.5…35.5**; wire channel, top panel-clamp bosses/pilots and arm-zone trims all follow
+  (+7.5). Pocket ceiling = TopPanel underside **32.5** → stack top 11.5+20.38 = 31.88,
+  **0.62 clearance**. Hinge tongue follows the slab (top 35.5, 7.5 above the base-arm
+  barrel top 28 — cosmetic step); pivot Y 56.375 / Z 19.75 unchanged. Sweep to 96.75°
+  hand-checked: tongue corners land in the well void / open air; verify physically at first
+  open.
+- **Hole positions** (diagram, Bottom view): (±83.00, ±49.50) from module centre → lid
+  coords **(−37.80 / 128.20, −61.00 / 38.00)** (pocket centre X 45.20, Y −11.50).
+- **Rule (2026-12-19): no attachment on the flat panels — every attachment lives on the
+  TPU frame.** (Panel screws pass through their panels into frame bosses — that stays;
+  nothing is fused to or anchored in a panel.)
+- **Mounts:** 4 corner **tabs fused into the pocket walls** of the LidFrame (TPU): box from
+  each pocket corner to (hole + 4.5), 0.5 embedded in both walls, **Z 28.13…32.25**
+  (0.25 above the module corner top 27.88, 0.25 below the panel underside 32.5). Nothing
+  attached to TopPanel.
+- **Holes (per corner, from the back/top):** Ø5 × 3 head recess down from the tab top
+  (Z 29.25…32.25) + **Ø2.2** clearance through the remaining tab (28.13…29.25). Tabs widened
+  to hole ± 4.5 (2.0 wall around the recess). M2 SHCS driven **from above** through the open
+  TopPanel, head seats in the recess, threads down into the module's threaded corner holes.
+  Retention only (no compression clamp). Start **M2×8**; set on the physical board.
+- **TopPanel display opening (2026-12-19):** pocket footprint (182.3 × 114.22) cut through
+  TopPanel — the panel covers only the wiring bay next to the display; over the display
+  area there is just the TPU frame around the pocket. Screws get direct top access, no panel
+  removal. 8 × 8 corner tab (TabTopBR) keeps the rear-right panel screw anchored, its
+  Ø3.4/Ø6.5 hole re-cut through the tab (HoleTopBR/CboreTopBR). TopPanel volume
+  102 078.14 → **39 719.22**; LidFrame **226 789.80** (widened tabs).
+- **BottomPanelL shrunk to the bay (2026-12-19):** X −138.35…−48.45 (bay footprint only),
+  volume **32 993.3**. Its old display opening + corner-tab features are dead — deleted.
+  Right-edge screws moved onto the partition line: new frame bosses/pilots (Ø8×5, Ø4.1)
+  fused at front (−51.45, −73.625) and rear (−51.45, 45.625), panel holes
+  Ø3.4 + Ø6.5 counterbores at matching X. Panel screw count stays 4.
+- **History warnings cleared:** Box9 (battery wire slot) + Box12 (cable tunnel) deleted —
+  both obsolete after the key floor was removed (well open top-to-bottom, nothing to cut).
+- Checked: panel bbox/volume, 4 panel holes + 2 new bay pilots at positions, 6 bodies,
+  full `inspect.interference` **0**; top view: panel covers the bay only.
+- **Display moved (2026-12-19):** pocket centre (45.20, −11.50) → **(40.20, −21.50)**
+  (−5 X toward the bay, −10 Y away from the hinge = max travel keeping a 2.5 wall;
+  "left" as seen facing the display, top = the edge that rises when the lid opens).
+  Pocket X −50.95…131.35, Y −78.61…35.61; front wall 2.515. Bay shrunk with it: cavity
+  right edge −53.45, wire channel re-cut through the 2.5 wall (X −53.95…−50.45),
+  BottomPanelL right edge −50.95. Display tabs/holes shifted with the pocket → holes at
+  **(−42.80 / 123.20, −71.00 / 28.00)**. Bay screws stay at X −51.45 (bosses bridge the
+  wall; right counterbores open at the panel edge, as at the left corners). TabTopBR
+  unchanged (its hole re-cut after its join). Volumes: LidFrame 234 401.3, BottomPanelL
+  32 120.0, TopPanel 41 243.7; interference **0**.
+- **Bay screws inset (2026-12-19):** right pair moved X −51.45 → **−54.95** (3.5 from the
+  panel edge; Ø6 head fully inside the panel, 0.75 margin to the Ø6.5 counterbore edge).
+  Bosses/pilots/holes/counterbores all follow; bosses still fuse at the front strip /
+  rear frame / wall corners. Rule: panel screws inset so the whole head stays in the
+  panel (head Ø6 assumed). Volumes: LidFrame 234 465.7, panel 32 067.3; interference **0**.
+- **Flush around the display + 5 mm front wall (2026-12-19):** pocket Y −76.125…38.095
+  (+2.485 back → front wall **5.0**; module centre Y −19.015, holes y −68.515/30.485).
+  `FlushDisp` cut: display-side seat floor down to the module top **31.88** (X −50.95…138.35,
+  Y −75.625…47.625, Z 31.88…35.5) — display and surrounding frame one flat plane; bay seat
+  and outer rim stay 35.5/32.5. Tab tops merge into the basin (recesses stay open, M2 heads
+  sit below 31.88). Right-wall pilots (136.35) lose 0.62 depth → 4.38, still ≥ 4.
+  LidFrame 235 395.1; interference **0**.
+
 ## Open
 
-- Carried open items: display module retention, screw-head details, USB host position.
+- Carried open items: display screw length on the physical module (M2×8 start),
+  first-open sweep check (tongue now 7.5 above the barrel), screw-head details, USB host
+  position.
 
 ## Hardware
 
 4× M3×8 (grid plate, from below into frame pilots above the plate — no holes in the
-bottom panel), 4× M3×8 SHCS (bottom-panel corners), 2× M5×14 thumb screws + 2× M5
-heat-set inserts in the lid tongue (hinge), M2 self-tap ×4 (Pico), M3 inserts per panel
-screw count.
+bottom panel), 4× M3×8 SHCS (bottom-panel corners — 2 left at (−136.35, ±), 2 new at
+(−54.95, −73.625 / 45.625) into the partition-line bosses), 2× M5×14 thumb screws + 2× M5
+heat-set inserts in the lid tongue (hinge), M2 self-tap ×4 (Pico), M2 SHCS ×4 (display
+retention — Ø5×3 head recess + Ø2.2 through the frame corner tabs, from above into the
+module's threaded holes, see Display retention), M3 inserts per panel screw count.

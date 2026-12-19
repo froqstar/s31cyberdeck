@@ -28,21 +28,25 @@ top), so the lid sits above the base: underside **Z=12.5** — snug, 0.5 mm abov
 
 ## Component inputs (sourced)
 
-> **Note (2026-12-14):** Guition's resources package carries a **structure diagram with all
-> display dimensions** — grab it and cross-check/extend the inputs below (mounting holes,
-> stack heights, connector keep-outs). Not in `vendor/` yet.
+> **Note (2026-12-18):** structure diagram pulled from Guition's official resource ZIP
+> (`JC1060F570C_I_W_Y.zip` → `3-Structure_Diagram/`) and added to `vendor/`:
+> `vendor/JC1060F570C_I_W_Y.pdf` (top/side/bottom views, dimensioned) + `.dwg` (native CAD).
+> Mounting holes are dimensioned there (bottom view) — see table below.
 
 | Component | Dimension | Value | Source |
 |---|---|---|---|
 | JC1060F570C module | outline | **181.80 × 113.72 mm** | vendor spec sheet `vendor/JC1060F570C_I_W_Y Specifications-EN.pdf`, Product parameters |
 | JC1060F570C | display area | 155.01 × 86.72 mm | same sheet |
 | JC1060F570C | thickness | body **~9 mm** (screen section labelled ~8 mm) | same sheet, Product Size drawing |
+| JC1060F570C | mounting holes | 4× **Ø2.00**, centres **(±83.00, ±49.50)** from module centre — insets 7.90 from the short edges, 7.36 from the long edges (166.00 / 99.00 = hole-to-hole spans) | structure diagram `vendor/JC1060F570C_I_W_Y.pdf`, Bottom view |
+| JC1060F570C | stack height | overall **20.38** incl. protruding connectors (side-view chain 16.38 / 8.00 / 8.38 / 5.00 / 4.00 — cross-check against the ~9 mm body figure) | same diagram, Side view |
 | JC1060F570C | connectors | on the PCB edge/back (USB-C ×2, TF socket, battery, UART0, I2C, Ethernet, FPC ×2) | same sheet, Interface Description (back view) |
 | M5 thumb screw | pivot | Ø5.5 clearance through the arm; threads into the neck insert | `case-keyboard-base.md` rev-e hinge |
 | M3 heat-set insert | front plate | pilot **Ø4.1** (PLA/PETG start range), depth = insert length + 1 mm | `solidcraft-cad` heat-set reference |
 
-Mounting holes for the display module are **not dimensioned anywhere in the spec sheet** —
-retention is an open item (see below); the pocket is sized 0.25 mm/side around the outline.
+Mounting holes for the display module are dimensioned in the structure diagram (4× Ø2.00,
+symmetric, see table); the spec sheet itself still has none. Retention design can use them
+(M2-class screws) — see open items.
 
 ## Layout (closed position)
 
@@ -129,8 +133,9 @@ inserts (user spec). Four bosses at the bay corners:
 
 ## Open items / assumptions
 
-- **Module retention:** no mounting holes in the spec sheet → pocket is a slip fit
-  (0.25/side); measure the physical module, then add bosses/screws.
+- **Module retention:** hole data now available (structure diagram: 4× Ø2.00 at
+  (±83.00, ±49.50) from centre); pocket is a slip fit (0.25/side) — add bosses/screws off
+  these positions, verify against the physical module.
 - **"5 mm behind the display" interpreted as** the band on the module's PCB side (Z 21.5…26.5
   in closed coords), reachable from the left compartment. If it instead meant 5 mm behind the
   module in Y (toward the hinge), move the band accordingly.
