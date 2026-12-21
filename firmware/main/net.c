@@ -72,6 +72,7 @@ static esp_timer_handle_t s_scan_wd;
 static bool s_connected = false;
 static bool s_associated = false; /* L2 association (may precede GOT_IP) */
 static EventGroupHandle_t s_wifi_eg;
+static esp_netif_t *s_sta_netif; /* the STA netif: gates the GOT_IP cache */
 #define WIFI_EVT_DISCONN BIT0
 static char s_cur_ssid[SSID_MAX + 1] = "";
 static char s_cur_ip[16] = ""; /* LAN IPv4, cached on GOT_IP */
@@ -296,19 +297,16 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         esp_timer_start_once((esp_timer_handle_t)arg, RETRY_MS * 1000);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_connected = true;
-        const esp_netif_ip_info_t *ii = (const esp_netif_ip_info_t *)data;
-        if (ii) {
-            snprintf(s_cur_ip, sizeof(s_cur_ip), IPSTR, IP2STR(&ii->ip));
+        /* Payload is ip_event_got_ip_t { esp_netif*, ip_info, ip_changed } —
+         * casting it to a bare esp_netif_ip_info_t* would alias the netif
+         * pointer as the address (top bar once showed handle bytes as IPv4).
+         * Gate on the STA netif so any other interface posting the same
+         * event cannot overwrite the LAN cache. */
+        const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)data;
+        if (ev && (!s_sta_netif || ev->esp_netif == s_sta_netif)) {
+            snprintf(s_cur_ip, sizeof(s_cur_ip), IPSTR, IP2STR(&ev->ip_info.ip));
         }
         ESP_LOGI(TAG, "got IP %s", s_cur_ip);
-        esp_netif_t *d = esp_netif_get_default_netif();
-        if (d) {
-            esp_netif_ip_info_t di;
-            if (esp_netif_get_ip_info(d, &di) == ESP_OK && di.ip.addr != 0) {
-                ESP_LOGI(TAG, "  default netif %s " IPSTR,
-                         esp_netif_get_ifkey(d), IP2STR(&di.ip));
-            }
-        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
         bool do_retry = s_retry_scan;
         if (do_retry) {
@@ -406,7 +404,8 @@ esp_err_t net_init(void)
     /* Default STA netif must exist BEFORE esp_wifi_init: without it the driver
      * associates but nothing runs DHCP → no IP → no GOT_IP ever (wizard then
      * times out with "connection failed" despite a real L2 connection). */
-    if (esp_netif_create_default_wifi_sta() == NULL) {
+    s_sta_netif = esp_netif_create_default_wifi_sta();
+    if (s_sta_netif == NULL) {
         ESP_LOGE(TAG, "wifi sta netif");
         return ESP_FAIL;
     }
