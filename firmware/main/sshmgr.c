@@ -28,17 +28,32 @@ extern int ssh_global_request(ssh_session session, const char *request,
 
 static const char *TAG = "sshmgr";
 
+/* PQ-only KEX: never silently fall back to classical key agreement. ML-KEM is
+ * preferred; SNTRUP keeps OpenSSH 9.0+ servers reachable. */
+static const char *PQ_KEX =
+    "mlkem768x25519-sha256,"
+    "sntrup761x25519-sha512,"
+    "sntrup761x25519-sha512@openssh.com";
+
+static bool pq_kex_selected(const char *name)
+{
+    if (name == NULL) {
+        return false;
+    }
+    return strcmp(name, "mlkem768x25519-sha256") == 0 ||
+           strcmp(name, "sntrup761x25519-sha512") == 0 ||
+           strcmp(name, "sntrup761x25519-sha512@openssh.com") == 0;
+}
+
 #define MAX_HOSTS SSHM_MAX_HOSTS
 #define MAX_CHANS 12
 #define CMD_QUEUE_LEN 8
 #define EV_QUEUE_LEN 256 /* ~1 MB PSRAM: burst headroom (scrollback ring freed) */
-/* libssh known_hosts lookup stacks two 8 KB line buffers (lookup entry_buf +
- * read_entries line, MAX_LINE_SIZE) plus 1 KB err msgs on top of the
- * connect/kex frames — 12 KB overflowed (stack protection fault / TLSF
- * corruption). The task's own 4 KB cmd/buf/ev structs are heap-allocated, so
- * 32 KB covers the libssh worst path with headroom — and xTaskCreate(40 KB)
- * failed outright on the tight internal heap ("task create failed"). */
-#define TASK_STACK 32768
+/* libssh known_hosts lookup overflowed at 12 KB (stack protection fault /
+ * TLSF corruption). PQ KEX raises the requirement further: libcrux ML-KEM
+ * documents ~40 KB stack and SNTRUP761 adds significant usage. Keep 96 KB per
+ * host in PSRAM (768 KB max); the tight internal-heap fallback may fail. */
+#define TASK_STACK 98304
 #define KEEPALIVE_US (30 * 1000000LL)
 #define RECONNECT_MIN_MS 1000
 #define RECONNECT_MAX_MS 30000
@@ -193,7 +208,17 @@ static int host_connect(host_t *h)
         if (h->ses == NULL) {
             return -1;
         }
-        /* Option-set failures here mean a malformed host entry — log, don't
+        /* A KEX option failure is fatal: continuing could negotiate classical
+         * KEX, which defeats the post-quantum-only policy. */
+        if (ssh_options_set(h->ses, SSH_OPTIONS_KEY_EXCHANGE, PQ_KEX) != SSH_OK) {
+            ESP_LOGE(TAG, "h%d PQ KEX option failed: %s", h->host,
+                     ssh_get_error(h->ses));
+            ssh_free(h->ses);
+            h->ses = NULL;
+            return -2;
+        }
+
+        /* Other option-set failures mean a malformed host entry — log, don't
          * abort: ssh_connect() will fail loudly anyway. */
         int orc = 0;
         orc |= ssh_options_set(h->ses, SSH_OPTIONS_HOST, hc.addr);
@@ -210,6 +235,16 @@ static int host_connect(host_t *h)
 
         int rc = ssh_connect(h->ses);
         if (rc == SSH_OK) {
+            const char *kex = ssh_get_kex_algo(h->ses);
+            if (!pq_kex_selected(kex)) {
+                ESP_LOGE(TAG, "h%d refused non-PQ KEX: %s", h->host,
+                         kex != NULL ? kex : "unknown");
+                ssh_disconnect(h->ses);
+                ssh_free(h->ses);
+                h->ses = NULL;
+                return -2;
+            }
+            ESP_LOGI(TAG, "h%d KEX %s", h->host, kex);
             break;
         }
         ESP_LOGW(TAG, "h%d connect %s failed (attempt %d): %s", h->host,

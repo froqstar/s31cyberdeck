@@ -62,6 +62,14 @@ Ask: how does the deck reach hosts without baked-in IPs/credentials? → **runti
 - **Verified:** build green (`cyberdeck.bin` 0x21f580, 73% of app partition free); nm confirms `ssh_init`/`_ssh_init`/`ssh_crypto_init`/`ssh_threads_init`/`ssh_dh_init`/`ssh_socket_init` now linked; sim still builds. Runtime on hardware → still blocked.
 - **Keygen cost** (measured with the exact ref10 sources the firmware links, x86 -O2): **0.34 ms/keygen** (300 iters, sign+verify round-trip sanity). ESP32-S31 @ 320 MHz → **~5–50 ms estimate** (estimate, hardware-blocked) + a few ms NVS write — no splash/"generating key" screen needed; the 5 s worry is ~100× off.
 
+### 2026-12-22 — post-quantum-only SSH key exchange
+- Follows the NSA's 2026-12-02 PQC advisory and OpenSSH's PQ guidance: enabled `CONFIG_LIBSSH_MLKEM=y` + `CONFIG_LIBSSH_SNTRUP761=y`; `sshmgr.c` now offers only `mlkem768x25519-sha256`, `sntrup761x25519-sha512`, and the OpenSSH SNTRUP alias, then verifies the negotiated name. Classical-only servers are refused; no silent fallback.
+- Raised the SSH task stack from 32 KB to 96 KB per host (768 KB max in PSRAM): the component Kconfig documents ~40 KB stack for libcrux ML-KEM and significant SNTRUP usage, so the old allocation was insufficient.
+- Verified: esp32s31 build green (`cyberdeck.bin` 0x26c620, 70% of the 8 MB app partition free); ELF strings + nm confirm both PQ implementations. Native selftests passed with ML-KEM-only and SNTRUP-only sshd; a curve25519-only sshd was refused. Hardware runtime, stack watermark, and tailnet-peer compatibility remain unverified.
+- Native OpenSSL libssh 0.12.2 pitfall: upstream sets `HAVE_OPENSSL_MLKEM` but KEX registration checks `HAVE_MLKEM`; the native test build therefore needs `-DCMAKE_C_FLAGS=-DHAVE_MLKEM=1`. The target Kconfig port defines the generic macro correctly.
+- Scope limit: user/host identity remains Ed25519 (`sshkey.c`); vendored libssh 0.12.2 has no ML-DSA signature implementation. PQ KEX does not make authentication post-quantum.
+- Sources: https://www.openssh.org/pq.html ; https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/
+
 ## Next steps / spike (status 2026-12-09)
 1. ~~Verify libssh2-esp + esp_wireguard build on esp32s31 / IDF ≥ 6.1~~ — **done at build level** (Spike log: libssh2 ✗ → david-cermak/libssh ✓ incl. client API; esp_wireguard ✓ after port). Remaining: **runtime** SSH session + tailnet session (MicroLink, 2026-12-10) → hardware-blocked.
 2. ~~libssh client example~~ — **done at compile level**: `examples/client` in the libssh clone builds green on s31, client API linked (Spike log 2nd entry). Runtime session → hardware-blocked.

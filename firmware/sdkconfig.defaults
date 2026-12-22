@@ -7,6 +7,9 @@ CONFIG_PARTITION_TABLE_OFFSET=0xA000
 CONFIG_LV_COLOR_DEPTH_16=y
 
 # libssh (david-cermak/libssh) requirements — see the project's spike log.
+# Post-quantum hybrid KEX; the application also restricts negotiation to these.
+CONFIG_LIBSSH_MLKEM=y
+CONFIG_LIBSSH_SNTRUP761=y
 CONFIG_MBEDTLS_THREADING_C=y
 CONFIG_MBEDTLS_THREADING_ALT=n
 CONFIG_MBEDTLS_THREADING_PTHREAD=y
