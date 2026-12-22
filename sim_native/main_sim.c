@@ -299,13 +299,13 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    const ssh_host_t *hc = sshm_host_get(host_idx);
-    if (!hc || !hc->name[0]) {
+    ssh_host_t hc;
+    if (!sshm_host_copy(host_idx, &hc) || !hc.name[0]) {
         fprintf(stderr, "host %d not configured\n", host_idx);
         return 2;
     }
     fprintf(stderr, "sim: host %d = %s@%s:%d session=%s %dx%d font=%d\n",
-            host_idx, hc->user, hc->addr, hc->port, session, cols, rows, font_px);
+            host_idx, hc.user, hc.addr, hc.port, session, cols, rows, font_px);
 
     /* LVGL offscreen display */
     lv_init();

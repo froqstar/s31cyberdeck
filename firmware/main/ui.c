@@ -387,9 +387,10 @@ static void rebuild_bar(int p)
         if (tabs[i].pane != p) {
             continue;
         }
-        const ssh_host_t *hc = sshm_host_get(tabs[i].host);
+        ssh_host_t hc;
+        bool hc_ok = sshm_host_copy(tabs[i].host, &hc);
         char t[96]; /* name(63) + ':' + sess(23) + NUL = 88 max */
-        snprintf(t, sizeof(t), "%s:%s", hc ? hc->name : "?", tabs[i].sess);
+        snprintf(t, sizeof(t), "%s:%s", hc_ok ? hc.name : "?", tabs[i].sess);
         bool act = (sel_tab == i);
         /* active tab: black bg so it merges with the terminal above;
          * selection is conveyed by the bg alone (white label). Full bar
@@ -483,9 +484,10 @@ static void add_tab(int hi, const char *session, int p, bool tmux)
 {
     /* one tab per tmux session: if already open, activate it instead */
     if (tmux) {
+        ssh_host_t hc;
+        bool hc_ok = sshm_host_copy(hi, &hc);
         for (int i = 0; i < n_tabs; i++) {
-            const ssh_host_t *hc = sshm_host_get(hi);
-            if (tabs[i].pane == p && tabs[i].host == hi && hc &&
+            if (tabs[i].pane == p && tabs[i].host == hi && hc_ok &&
                 strcmp(tabs[i].sess, session) == 0) {
                 activate_tab(i);
                 return;
@@ -762,8 +764,10 @@ static void dd_row_host_cb(lv_event_t *e)
     lv_obj_set_style_pad_all(hdr, 0, 0);
     lv_obj_t *back = mk_icon_btn(hdr, MDI_ARROW_LEFT, C_BTN, C_FG, dd_back_cb, NULL, 4);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
-    const ssh_host_t *hc = sshm_host_get(hi);
-    mk_label(hdr, hc ? hc->name : "?");
+    ssh_host_t hc;
+    bool hc_ok = sshm_host_copy(hi, &hc);
+    const char *host_name = hc_ok ? hc.name : "?";
+    mk_label(hdr, host_name);
     lv_obj_t *status = lv_obj_create(dd_win);
     lv_obj_set_width(status, LV_PCT(100));
     lv_obj_set_height(status, 60);
@@ -771,7 +775,7 @@ static void dd_row_host_cb(lv_event_t *e)
     lv_obj_set_style_border_width(status, 0, 0);
     lv_obj_set_style_pad_all(status, 0, 0);
     char msg[96];
-    snprintf(msg, sizeof(msg), "connecting to %s ...", hc ? hc->name : "?");
+    snprintf(msg, sizeof(msg), "connecting to %s ...", host_name);
     lv_obj_t *l = mk_label(status, msg);
     lv_obj_center(l);
     sshm_list_sessions(hi);
@@ -862,8 +866,9 @@ static void open_host_dropdown(int p)
     style_list(list);
     lv_obj_t *first = NULL;
     for (int i = 0; i < n; i++) {
-        const ssh_host_t *hc = sshm_host_get(i);
-        lv_obj_t *row = style_row(lv_list_add_btn(list, NULL, hc ? hc->name : "?"));
+        ssh_host_t hc;
+        bool hc_ok = sshm_host_copy(i, &hc);
+        lv_obj_t *row = style_row(lv_list_add_btn(list, NULL, hc_ok ? hc.name : "?"));
         lv_obj_add_event_cb(row, dd_row_host_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         if (!first) {
             first = row;
@@ -910,8 +915,9 @@ static void open_tmux_dropdown(int hi, int p)
     lv_obj_set_style_pad_all(hdr, 0, 0);
     lv_obj_t *back = mk_icon_btn(hdr, MDI_ARROW_LEFT, C_BTN, C_FG, dd_back_cb, NULL, 4);
     lv_obj_set_style_bg_opa(back, LV_OPA_TRANSP, 0);
-    const ssh_host_t *hc = sshm_host_get(hi);
-    lv_obj_t *hdr_lbl = mk_label(hdr, hc ? hc->name : "?");
+    ssh_host_t hc;
+    bool hc_ok = sshm_host_copy(hi, &hc);
+    lv_obj_t *hdr_lbl = mk_label(hdr, hc_ok ? hc.name : "?");
     lv_obj_set_flex_grow(hdr_lbl, 1);
     lv_obj_set_style_align(hdr_lbl, LV_ALIGN_LEFT_MID, 0);
     lv_obj_t *list = lv_list_create(dd_win);

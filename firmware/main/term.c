@@ -417,6 +417,8 @@ static void csi_dispatch(term_t *t, char final, const int *p, int pn, bool priv)
         cell_t *s = screen(t);
         cell_t b = cell_blank(t);
         int n = a0 ? a0 : 1;
+        int avail = t->cols - t->cx;
+        if (n > avail) n = avail;
         for (int x = t->cx; x + n < t->cols; x++) s[t->cy * t->cols + x] = s[t->cy * t->cols + x + n];
         for (int x = t->cols - n; x < t->cols; x++) s[t->cy * t->cols + x] = b;
         mark_dirty(t, t->cy, t->cy);

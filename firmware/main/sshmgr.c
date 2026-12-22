@@ -163,8 +163,8 @@ static QueueHandle_t psram_queue(uint32_t len, uint32_t item_size, void **store_
 
 static int host_connect(host_t *h)
 {
-    const ssh_host_t *hc = sshm_host_get(h->host);
-    if (hc == NULL) {
+    ssh_host_t hc;
+    if (!sshm_host_copy(h->host, &hc)) {
         return -1;
     }
     ssh_key pk = sshkey_privkey();
@@ -172,7 +172,7 @@ static int host_connect(host_t *h)
         ESP_LOGE(TAG, "h%d: no device key loaded", h->host);
         return -3;
     }
-    int port = hc->port;
+    int port = hc.port;
     int verbosity = SSH_LOG_WARN;
     /* Host-key verification OFF: tailnet membership is the safety net (a peer
      * must be on our tailnet to be listed), and there is no known_hosts store
@@ -196,9 +196,9 @@ static int host_connect(host_t *h)
         /* Option-set failures here mean a malformed host entry — log, don't
          * abort: ssh_connect() will fail loudly anyway. */
         int orc = 0;
-        orc |= ssh_options_set(h->ses, SSH_OPTIONS_HOST, hc->addr);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_HOST, hc.addr);
         orc |= ssh_options_set(h->ses, SSH_OPTIONS_PORT, &port);
-        orc |= ssh_options_set(h->ses, SSH_OPTIONS_USER, hc->user);
+        orc |= ssh_options_set(h->ses, SSH_OPTIONS_USER, hc.user);
         orc |= ssh_options_set(h->ses, SSH_OPTIONS_TIMEOUT, &timeout);
         orc |= ssh_options_set(h->ses, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
         orc |= ssh_options_set(h->ses, SSH_OPTIONS_STRICTHOSTKEYCHECK, &strict);
@@ -213,7 +213,7 @@ static int host_connect(host_t *h)
             break;
         }
         ESP_LOGW(TAG, "h%d connect %s failed (attempt %d): %s", h->host,
-                 hc->addr, attempt + 1, ssh_get_error(h->ses));
+                 hc.addr, attempt + 1, ssh_get_error(h->ses));
         ssh_free(h->ses);
         h->ses = NULL;
         if (attempt >= 1) {
@@ -222,7 +222,7 @@ static int host_connect(host_t *h)
         vTaskDelay(pdMS_TO_TICKS(RETRY_DELAY_MS));
     }
 
-    int auth = ssh_userauth_publickey(h->ses, hc->user, pk);
+    int auth = ssh_userauth_publickey(h->ses, hc.user, pk);
     if (auth != SSH_AUTH_SUCCESS) {
         ESP_LOGW(TAG, "h%d auth failed (status %d): %s", h->host, auth,
                  ssh_get_error(h->ses));
@@ -249,7 +249,7 @@ static int host_connect(host_t *h)
             setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
         }
     }
-    ESP_LOGI(TAG, "h%d connected to %s", h->host, hc->addr);
+    ESP_LOGI(TAG, "h%d connected to %s", h->host, hc.addr);
     return 0;
 }
 
@@ -1024,55 +1024,53 @@ void sshm_set_hosts(const ssh_host_t *hosts, int n)
     }
     if (s_host_lock == NULL) {
         s_host_lock = xSemaphoreCreateMutex();
+        if (s_host_lock == NULL) {
+            ESP_LOGE(TAG, "host-list mutex unavailable");
+            return;
+        }
     }
-    if (s_host_lock) {
-        xSemaphoreTake(s_host_lock, portMAX_DELAY);
-    }
+    xSemaphoreTake(s_host_lock, portMAX_DELAY);
     for (int i = 0; i < n; i++) {
         s_host_list[i] = hosts[i];
     }
     s_host_n = n;
-    if (s_host_lock) {
-        xSemaphoreGive(s_host_lock);
-    }
+    xSemaphoreGive(s_host_lock);
 }
 
 int sshm_host_count(void)
 {
-    return s_host_n;
-}
-
-const ssh_host_t *sshm_host_get(int idx)
-{
-    if (idx < 0 || idx >= s_host_n) {
-        return NULL;
+    if (s_host_lock == NULL) {
+        return 0;
     }
-    return &s_host_list[idx];
+    xSemaphoreTake(s_host_lock, portMAX_DELAY);
+    int n = s_host_n;
+    xSemaphoreGive(s_host_lock);
+    return n;
 }
 
 bool sshm_host_copy(int idx, ssh_host_t *out)
 {
-    if (idx < 0 || idx >= s_host_n || out == NULL) {
+    if (out == NULL || idx < 0 || idx >= MAX_HOSTS || s_host_lock == NULL) {
         return false;
     }
-    if (s_host_lock) {
-        xSemaphoreTake(s_host_lock, portMAX_DELAY);
+    xSemaphoreTake(s_host_lock, portMAX_DELAY);
+    bool ok = idx < s_host_n;
+    if (ok) {
+        *out = s_host_list[idx];
     }
-    if (idx >= s_host_n) { /* replaced/shrunk while waiting */
-        if (s_host_lock) {
-            xSemaphoreGive(s_host_lock);
-        }
-        return false;
-    }
-    *out = s_host_list[idx];
-    if (s_host_lock) {
-        xSemaphoreGive(s_host_lock);
-    }
-    return true;
+    xSemaphoreGive(s_host_lock);
+    return ok;
 }
 
 void sshm_init(void)
 {
+    if (s_host_lock == NULL) {
+        s_host_lock = xSemaphoreCreateMutex();
+        if (s_host_lock == NULL) {
+            ESP_LOGE(TAG, "host-list mutex unavailable");
+        }
+    }
+
     /* libssh expands ~ paths via $HOME (getpwuid/passwd don't exist on
      * bare-metal newlib) — without it ssh_connect()/ssh_options_apply()
      * abort ("Failed to process system configuration files" / "Couldn't
@@ -1100,7 +1098,7 @@ void sshm_init(void)
             ESP_LOGW(TAG, "h%d cmd queue PSRAM alloc failed; using internal heap", i);
             s_hosts[i].cmdq = xQueueCreate(CMD_QUEUE_LEN, sizeof(cmd_t));
         }
-        s_hosts[i].list_acc = heap_caps_malloc(SSHM_DATA_MAX, MALLOC_CAP_SPIRAM);
+        s_hosts[i].list_acc = heap_caps_malloc(SSHM_DATA_MAX + 1, MALLOC_CAP_SPIRAM);
         s_hosts[i].pend = heap_caps_malloc(PEND_CAP * sizeof(pend_rec_t),
                                            MALLOC_CAP_SPIRAM);
         if (s_hosts[i].pend == NULL) {
