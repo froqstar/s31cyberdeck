@@ -84,10 +84,13 @@ static kbd_shortcut_cb_t s_shortcut_cb;
 static volatile bool s_overlay = false;
 
 /* Shared decode state: consecutive-report diff (press/release) for every
- * source. s_dec_mutex serialises the producer contexts (kbd task + USB
- * HID driver task); with a single source there is no contention. */
+ * source. s_prev starts all-zeros (= all keys released), so the FIRST report
+ * after boot is diffed too: a boot-protocol keyboard with idle 0 only emits
+ * on change, making its first report the first keypress itself — gating that
+ * behind a "have prev" flag ate exactly the first press (terminal or lock
+ * screen) on every boot. s_dec_mutex serialises the producer contexts (kbd
+ * task + USB HID driver task); with a single source there is no contention. */
 static uint8_t s_prev[8];
-static bool s_have_prev;
 static SemaphoreHandle_t s_dec_mutex;
 
 /* Decoded actions of one report, dispatched AFTER s_dec_mutex is released —
@@ -219,11 +222,8 @@ void kbd_feed_report(const uint8_t r[8])
     kbd_act_t acts[ACT_MAX];
     int n_act = 0;
     xSemaphoreTake(s_dec_mutex, portMAX_DELAY);
-    if (s_have_prev) {
-        collect_report(acts, &n_act, r, s_prev);
-    }
+    collect_report(acts, &n_act, r, s_prev);
     memcpy(s_prev, r, 8);
-    s_have_prev = true;
     xSemaphoreGive(s_dec_mutex);
     dispatch_acts(acts, n_act);
 }
