@@ -2764,6 +2764,12 @@ static void kbd_shortcut_cb(kbd_shortcut_t sc)
     case KBD_SC_SWITCH_VIEW:
         switch_view();
         break;
+    case KBD_SC_FONT_DEC:
+        font_step(-1);
+        break;
+    case KBD_SC_FONT_INC:
+        font_step(+1);
+        break;
     default:
         break;
     }

@@ -146,7 +146,8 @@ static void collect_report(kbd_act_t *acts, int *n_act, const uint8_t r[8],
             a->key = code;
         } else {
             /* Global shortcuts first: Ctrl+T/W, Super+L, Ctrl+Tab,
-             * Alt+Tab (view switch) — the terminal must not see these bytes.
+             * Alt+Tab (view switch), Ctrl+/-/= (font) — the terminal must
+             * not see these bytes.
              * Boot-protocol reports carry no auto-repeat: one step per tap. */
             kbd_shortcut_t sc =
                 s_shortcut_cb ? decode_shortcut(u, mods) : KBD_SC_NONE;
@@ -331,6 +332,14 @@ static kbd_shortcut_t decode_shortcut(uint8_t usage, uint8_t mods)
         }
         if (usage == U_TAB) {
             return (mods & MOD_SHIFT) ? KBD_SC_TAB_PREV : KBD_SC_TAB_NEXT;
+        }
+        if (usage == 0x2D) { /* '-': shrink the selected tab's font */
+            return KBD_SC_FONT_DEC;
+        }
+        if (usage == 0x2E) { /* '=': grow. '+' is Shift on this key, so the
+                              * '+' chord arrives as Ctrl+Shift+= (±Shift
+                              * accepted — both land on 0x2E) */
+            return KBD_SC_FONT_INC;
         }
         return KBD_SC_NONE;
     }

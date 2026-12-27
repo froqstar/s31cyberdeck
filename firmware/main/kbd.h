@@ -37,9 +37,9 @@ void kbd_set_scroll_cb(kbd_scroll_cb_t cb);
 
 /* Global shortcuts: chords intercepted in terminal mode BEFORE the terminal
  * decode (Super+L lock, Ctrl+T new tab, Ctrl+W close tab, Ctrl(+Shift)+Tab
- * tab cycle, Alt+Tab view switch). Overlay mode (prompt/dropdown/lock) wins
- * over them. Called from the kbd/USB task — the handler takes the display
- * lock. */
+ * tab cycle, Alt+Tab view switch, Ctrl+/-/= font step). Overlay mode
+ * (prompt/dropdown/lock) wins over them. Called from the kbd/USB task — the
+ * handler takes the display lock. */
 typedef enum {
     KBD_SC_NONE = 0,
     KBD_SC_LOCK,        /* Super+L */
@@ -48,6 +48,8 @@ typedef enum {
     KBD_SC_TAB_NEXT,    /* Ctrl+Tab */
     KBD_SC_TAB_PREV,    /* Ctrl+Shift+Tab */
     KBD_SC_SWITCH_VIEW, /* Alt+Tab (dual view) */
+    KBD_SC_FONT_DEC,    /* Ctrl+- (or Ctrl+Shift+-) */
+    KBD_SC_FONT_INC,    /* Ctrl+= / Ctrl+Shift+= (the '+' chord) */
 } kbd_shortcut_t;
 
 typedef void (*kbd_shortcut_cb_t)(kbd_shortcut_t sc);
