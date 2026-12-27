@@ -35,10 +35,14 @@ static const char *TAG = "sshmgr";
 /* libssh known_hosts lookup stacks two 8 KB line buffers (lookup entry_buf +
  * read_entries line, MAX_LINE_SIZE) plus 1 KB err msgs on top of the
  * connect/kex frames — 12 KB overflowed (stack protection fault / TLSF
- * corruption). The task's own 4 KB cmd/buf/ev structs are heap-allocated, so
- * 32 KB covers the libssh worst path with headroom — and xTaskCreate(40 KB)
- * failed outright on the tight internal heap ("task create failed"). */
-#define TASK_STACK 32768
+ * corruption). Then PQ KEX overflowed 32 KB too: mlkem768x25519 kex makes the
+ * deck generate an ML-KEM-768 keypair and libcrux's keygen chain (deep nest of
+ * 1–2 KB frames: ind_cca_generate_keypair → poly matrix/NTT) blew right past
+ * it (stack protection fault in "ssh", MEPC in libcrux_ml_kem_polynomial_ZERO).
+ * The task's own 4 KB cmd/buf/ev structs are heap-allocated and the stack rides
+ * PSRAM when present (xTaskCreateWithCaps SPIRAM), so 64 KB is affordable; the
+ * internal-RAM fallback path only runs on decks without PSRAM. */
+#define TASK_STACK 65536
 #define KEEPALIVE_US (30 * 1000000LL)
 #define RECONNECT_MIN_MS 1000
 #define RECONNECT_MAX_MS 30000
