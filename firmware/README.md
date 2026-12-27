@@ -15,11 +15,18 @@ cd firmware
 idf.py --preview set-target esp32s31
 idf.py --preview bmgr -b jc1060f570c     # generates components/gen_bmgr_codes/
 idf.py --preview build
-idf.py --preview flash monitor           # CN2 UART0 header (VIN/UART0/GND)
+idf.py --preview -p /dev/ttyACM0 flash monitor   # UART fallback — OTA is the
+                                                 # normal loop: ./tools/ota.sh
 ```
 
 Re-run `bmgr` after changing anything under the board YAML; re-run `set-target`
 only when switching chips (delete `build/` + `components/gen_bmgr_codes/` first).
+
+**Flashing:** the deck is dual-bank (2026-12-27) — normal updates are OTA over
+the tailnet (`./tools/ota.sh`, no password; see §OTA below). UART
+(`idf.py flash`) is the fallback when OTA breaks or the partition table
+changes: it always writes `ota_0`, so if otadata points at `ota_1` erase it
+(`esptool erase_region 0x14000 0x2000`) or push one OTA round-trip.
 
 **Status: full build green** (2026-12-10): all modules compile, `cyberdeck.bin`
 ≈1.9 MB. Since the first green build: SSH auto-reconnect with backoff (tabs
@@ -150,11 +157,12 @@ own tailnet IP, so tailnet membership is the trust boundary. Setting
 `CONFIG_ML_CONFIG_HTTPD_PASSWORD` re-enables Basic auth (stash in
 `~/.config/cyberdeck-httpd-password` or `$ML_HTTP_PASSWORD`). `GET /api/status`
 reports `fw_version` (git describe at build time), `fw_partition` and state.
-**Migration from the old factory layout needs one UART flash** (new partition
-table); after that everything is OTA. Note: a plain `idf.py flash` always
-writes `ota_0` — if otadata points at `ota_1`, erase otadata
-(`esptool erase_region 0x14000 0x2000`) or the deck keeps booting the other
-bank. Details: [docs/ota-feasibility.md](../docs/ota-feasibility.md).
+**Migration done 2026-12-27** (factory layout → dual-bank, one UART flash
+from froqpad over the onboard USB-JTAG): boots `ota_0` on the new table,
+NVS intact, first push verified `ota_0 → ota_1`. UART is fallback only —
+note: a plain `idf.py flash` always writes `ota_0`; if otadata points at
+`ota_1`, erase otadata (`esptool erase_region 0x14000 0x2000`) or push one
+OTA round-trip. Details: [docs/ota-feasibility.md](../docs/ota-feasibility.md).
 
 ## Architecture
 
