@@ -10,7 +10,7 @@ ESP32-S31 is a **preview** target in IDF 6.1 → every `idf.py` command needs
 `--preview`:
 
 ```sh
-source ~/esp/esp-idf-v6.1.1/export.sh
+source ~/hermes/esp/esp-idf-v6.1.1/export.sh
 cd firmware
 idf.py --preview set-target esp32s31
 idf.py --preview bmgr -b jc1060f570c     # generates components/gen_bmgr_codes/

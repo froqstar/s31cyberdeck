@@ -2259,6 +2259,47 @@ static void refresh_topbar(void)
 
 /* ---- keyboard indev ---- */
 
+/* ESC closes the topmost open dialog. Order = likely stacking, deepest last
+ * (a kill confirm can sit on the host dropdown; the dropdown survives the
+ * close via kill_panel_close). The lock screen and the provisioning wizard
+ * are NOT dialogs: while they own the keyboard, ESC must fall through (the
+ * lock consumes it as a typed char, the wizard ignores it). */
+static bool esc_close_dialog(void)
+{
+    if (s_lock_active || s_prov_active) {
+        return false;
+    }
+    if (err_win) {
+        err_ok_cb(NULL);
+        return true;
+    }
+    if (sshkey_win) {
+        sshkey_close_cb(NULL);
+        return true;
+    }
+    if (wifi_pwd_win) {
+        wifi_pwd_cancel_cb(NULL);
+        return true;
+    }
+    if (kill_win) {
+        kill_no_cb(NULL); /* safe action: cancel / detach */
+        return true;
+    }
+    if (prompt_win) {
+        cancel_session_cb(NULL);
+        return true;
+    }
+    if (wifi_win) {
+        wifi_close_cb(NULL);
+        return true;
+    }
+    if (dd_win) {
+        close_dd();
+        return true;
+    }
+    return false;
+}
+
 /* LVGL only counts a keypad press on a RELEASED->PRESSED transition, so two
  * keys popped on consecutive PRESSED cycles would lose the second one. Emit
  * the release in between and hold the new key for the next cycle. */
@@ -2288,6 +2329,15 @@ static void indev_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
         }
     } else if (q && xQueueReceive(q, &key, 0) == pdTRUE) {
         press = true;
+    }
+
+    /* ESC with a dialog open: close it and swallow the key (it never has to
+     * reach LVGL — the dialog is gone by the time the event would dispatch) */
+    if (key == LV_KEY_ESC && esc_close_dialog()) {
+        key = 0;
+        press = false;
+        s_kbd_hold = 0;
+        s_kbd_hold_valid = false;
     }
 
     s_kbd_pressed = press;

@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 HOST="${1:-100.105.115.66}"
-PW="${ML_H…?""}"
+PW="${ML_HTTP_PASSWORD:-}"
 [ -n "$PW" ] || PW="$(cat "$HOME/.config/cyberdeck-httpd-password" 2>/dev/null || true)"
 
 idf.py --preview build
