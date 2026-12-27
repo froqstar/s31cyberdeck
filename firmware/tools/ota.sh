@@ -4,17 +4,16 @@
 #
 #   ./ota.sh [tailnet-ip]        default: 100.105.115.66
 #
-# Config-HTTPD password: $ML_HTTP_PASSWORD, else ~/.config/cyberdeck-httpd-password.
-# The deck generates it on the first boot with the OTA server enabled and
-# prints it to the log once ("Config UI password generated") — stash it in the
-# file above; it is never committed.
+# Config-HTTPD auth: the deck runs patched MicroLink (auth off — empty
+# ML_CONFIG_HTTPD_PASSWORD, server bound to the deck's tailnet IP only).
+# A device with a password set still works: $ML_HTTP_PASSWORD, else
+# ~/.config/cyberdeck-httpd-password if present.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 HOST="${1:-100.105.115.66}"
 PW="${ML_H…?""}"
 [ -n "$PW" ] || PW="$(cat "$HOME/.config/cyberdeck-httpd-password" 2>/dev/null || true)"
-[ -n "$PW" ] || { echo "no password: set ML_HTTP_PASSWORD or ~/.config/cyberdeck-httpd-password" >&2; exit 2; }
 
 idf.py --preview build
 

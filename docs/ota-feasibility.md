@@ -224,6 +224,17 @@ extra OTA round-trip.
   gen_esp32part.py; sim_native selftest PASS. Commit 47fe2d7 (amended for this log line). Remaining:
   UART migration flash + on-target checks (Phase 1 steps 5-6), first OTA
   push (Phase 2 step 8), bad-image rollback test (Phase 3).
+- **2026-12-27** — auth removed (decision: tailnet-only binding is the trust
+  boundary, same call as SSH host-key verification off). Patched vendored
+  MicroLink `ml_config_httpd.c`: `http_pw_init` no longer generates/stores a
+  password when `ML_CONFIG_HTTPD_PASSWORD` is empty (auth off, log once),
+  `http_guard_ct` skips the 401 when no password is set; address binding +
+  Host IP-literal + CSRF guards unchanged. Re-applied by
+  `tools/patch_managed_components.sh` (which also gained the missing
+  `managed_components/` prefix on the libssh path). `ml_ota.py`/`ota.sh`
+  accept an empty password. Merged `origin/dualbank` into main on
+  froqpad; built here; UART migration flash via onboard USB-JTAG
+  (/dev/ttyACM0). No serial password capture needed anymore.
 
 ## 5. Sources
 

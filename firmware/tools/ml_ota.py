@@ -86,16 +86,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("image", help="app image (.bin) from the build directory")
     p.add_argument("hosts", nargs="+", help="tailnet IPs or MagicDNS names")
-    p.add_argument("--password", default=os.environ.get("ML_HTTP_PASSWORD"),
-                   help="config UI password (default: $ML_HTTP_PASSWORD)")
+    p.add_argument("--password", default=os.environ.get("ML_HTTP_PASSWORD", ""),
+                   help="config UI password (default: $ML_HTTP_PASSWORD; empty = auth off)")
     p.add_argument("--port", type=int, default=80)
     p.add_argument("--parallel", type=int, default=4, help="devices updated at once (default 4)")
     p.add_argument("--upload-timeout", type=int, default=300)
     p.add_argument("--wait", type=int, default=360,
                    help="seconds to wait for a device to come back (default 360)")
     args = p.parse_args()
-    if not args.password:
-        p.error("set --password or ML_HTTP_PASSWORD")
 
     with open(args.image, "rb") as f:
         image = f.read()

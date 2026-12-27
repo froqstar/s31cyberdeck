@@ -142,9 +142,13 @@ back. Push from a tailnet machine:
 cd firmware && ./tools/ota.sh            # build + push to 100.105.115.66
 ```
 
-Password: generated on the deck's first boot with the OTA server, printed to
-the log once ("Config UI password generated") — keep it in
-`~/.config/cyberdeck-httpd-password` or `$ML_HTTP_PASSWORD`. `GET /api/status`
+Password: **auth off by default** — the deck runs patched MicroLink
+(`http_pw_init`: empty `ML_CONFIG_HTTPD_PASSWORD` ⇒ no password generated,
+`http_guard_ct` skips the 401; re-apply after a component refetch with
+`tools/patch_managed_components.sh`). The server answers only on the deck's
+own tailnet IP, so tailnet membership is the trust boundary. Setting
+`CONFIG_ML_CONFIG_HTTPD_PASSWORD` re-enables Basic auth (stash in
+`~/.config/cyberdeck-httpd-password` or `$ML_HTTP_PASSWORD`). `GET /api/status`
 reports `fw_version` (git describe at build time), `fw_partition` and state.
 **Migration from the old factory layout needs one UART flash** (new partition
 table); after that everything is OTA. Note: a plain `idf.py flash` always

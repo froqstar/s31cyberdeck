@@ -34,10 +34,12 @@ only): GET `/api/status` → POST `/api/ota` (image streams into the inactive
 bank, chip + SHA-256 checked) → device restarts → tool waits and verifies
 `fw_partition` flipped + `state: CONNECTED`. Prints kB/s and exit code.
 
-Password (HTTP Basic, user `admin`): generated on the deck's first boot with
-the OTA server, printed once to the log (`Config UI password generated`).
-Keep it in `~/.config/cyberdeck-httpd-password` or export `ML_HTTP_PASSWORD`.
-Never commit it.
+Password (HTTP Basic, user `admin`): **off by default** — the deck runs
+patched MicroLink (empty `ML_CONFIG_HTTPD_PASSWORD` ⇒ no auth; the server
+answers only on the deck's tailnet IP, so tailnet membership is the trust
+boundary). `ota.sh`/`ml_ota.py` send `admin:` with an empty password and
+still work against an unpatched device if you stash a password in
+`~/.config/cyberdeck-httpd-password` or `$ML_HTTP_PASSWORD`.
 
 Status check by hand:
 
@@ -71,8 +73,10 @@ curl -u admin:"$PW" http://100.105.115.66/api/status
 - **Root `sdkconfig` wins over defaults** for symbols already present in it
   (it is gitignored, holds credentials). After changing Kconfig defaults,
   back it up, delete it, rebuild.
-- `ML_CONFIG_HTTPD_PASSWORD` empty = generated at first boot, log-only —
-  grab it from the serial log or the device is locked out.
+- **Auth-off patch:** `ml_config_httpd.c` patched (`http_pw_init` skips
+  generation when `ML_CONFIG_HTTPD_PASSWORD` is empty; `http_guard_ct`
+  skips the 401) — re-applied by `tools/patch_managed_components.sh` after
+  a component refetch. Setting `ML_CONFIG_HTTPD_PASSWORD` re-enables auth.
 - While the running image is `PENDING_VERIFY`, `esp_ota_begin` fails
   `ESP_ERR_OTA_ROLLBACK_INVALID_STATE` until confirmed — only reachable if
   you OTA twice within the 300 s confirm window; let it settle.
