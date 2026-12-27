@@ -35,6 +35,11 @@
  * all fed, then the shown pane-0 tab (gamma) is closed — pane 0 must show the
  * fallback tab's content (alpha), not a black pane:
  *   --png fb.ppm --prov deck,secret --closefallback
+ *
+ * Re-lock regression: unlock (--unlock correct), then ui_lock_show() as on
+ * wake-from-sleep — the ring must start EMPTY (no segment left over from the
+ * unlock session):
+ *   --png relock.ppm --prov deck,secret --paired --unlock correct --relock
  */
 #include <getopt.h>
 #include <stdbool.h>
@@ -164,6 +169,7 @@ int main(int argc, char **argv)
     const char *steps_out = "/tmp/opencode/kbdstep";
     int fontstep = 0; /* step the selected tab's font N times, PPM each step */
     bool closefallback = false;
+    bool relock = false;
     bool dump0 = false;
     bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
     bool show_dd = false;
@@ -193,10 +199,11 @@ int main(int argc, char **argv)
         {"steps-out", required_argument, 0, 'I'},
         {"fontstep", required_argument, 0, 'F'},
         {"closefallback", no_argument, 0, 'Q'},
+        {"relock", no_argument, 0, 'R'},
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:X:i:I:F:Q", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:X:i:I:F:QR", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -222,6 +229,7 @@ int main(int argc, char **argv)
         case 'I': steps_out = optarg; break;
         case 'F': fontstep = atoi(optarg); break;
         case 'Q': closefallback = true; break;
+        case 'R': relock = true; break;
         }
     }
 
@@ -378,6 +386,7 @@ int main(int argc, char **argv)
     bool split_sent = false, feed_sent = false;
     bool fontstep_sent = false;
     bool closefb_sent = false;
+    bool relock_sent = false;
     for (;;) {
         double el = (double)(esp_timer_get_time() - t0) / 1e6;
         if (type_arg && !type_sent && el > 0.4) {
@@ -537,6 +546,18 @@ int main(int argc, char **argv)
                     lv_timer_handler();
                 }
                 ui_sim_close_tab(2); /* the shown pane-0 tab */
+                for (int i = 0; i < 8; i++) {
+                    usleep(6000);
+                    lv_timer_handler();
+                }
+                lvgl_display_unlock();
+            }
+        }
+        if (relock && !relock_sent && el > 2.0) {
+            /* Wake-from-sleep path: re-open the lock over the normal UI. */
+            relock_sent = true;
+            if (lvgl_display_lock(100)) {
+                ui_lock_show();
                 for (int i = 0; i < 8; i++) {
                     usleep(6000);
                     lv_timer_handler();

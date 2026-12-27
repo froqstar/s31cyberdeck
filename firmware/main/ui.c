@@ -1919,6 +1919,8 @@ static void lock_key_cb(lv_event_t *e)
 /* Caller holds the display lock. */
 static void lock_open(void)
 {
+    lock_seg_start = -1; /* empty ring: the unlock session's segment must not
+                          * survive into a re-lock (wake from sleep) */
     lock_win = lv_obj_create(lv_screen_active());
     lv_obj_set_size(lock_win, HOR, VER);
     lv_obj_set_pos(lock_win, 0, 0);
