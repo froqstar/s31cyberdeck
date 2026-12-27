@@ -192,7 +192,8 @@ static void scroll_down(term_t *t, int top, int bottom, int n)
 }
 
 /* Codepoints the pixel font lacks, remapped to close ASCII stand-ins.
- * Hermes prompts use ❯/›/▸ arrows and ·/⋅ mid-dots; render as > and -. */
+ * Hermes prompts use ❯/›/▸ arrows and ·/⋅ mid-dots; prose uses — em dashes;
+ * render as > and -. */
 static uint16_t glyph_sub(uint32_t ch)
 {
     switch (ch) {
@@ -202,6 +203,7 @@ static uint16_t glyph_sub(uint32_t ch)
             return '>';
         case 0x00b7: /* · */
         case 0x22c5: /* ⋅ */
+        case 0x2014: /* — em dash */
             return '-';
         case 0x2624: /* ☤ rod of Aesculap */
         case 0x2695: /* ⚕ staff of Aesculap */
