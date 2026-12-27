@@ -35,5 +35,23 @@ void kbd_set_term_cb(kbd_term_cb_t cb);
 typedef void (*kbd_scroll_cb_t)(int dir, int page);
 void kbd_set_scroll_cb(kbd_scroll_cb_t cb);
 
+/* Global shortcuts: chords intercepted in terminal mode BEFORE the terminal
+ * decode (Super+L lock, Ctrl+T new tab, Ctrl+W close tab, Ctrl(+Shift)+Tab
+ * tab cycle, Alt+Tab view switch). Overlay mode (prompt/dropdown/lock) wins
+ * over them. Called from the kbd/USB task — the handler takes the display
+ * lock. */
+typedef enum {
+    KBD_SC_NONE = 0,
+    KBD_SC_LOCK,        /* Super+L */
+    KBD_SC_NEW_TAB,     /* Ctrl+T */
+    KBD_SC_CLOSE_TAB,   /* Ctrl+W */
+    KBD_SC_TAB_NEXT,    /* Ctrl+Tab */
+    KBD_SC_TAB_PREV,    /* Ctrl+Shift+Tab */
+    KBD_SC_SWITCH_VIEW, /* Alt+Tab (dual view) */
+} kbd_shortcut_t;
+
+typedef void (*kbd_shortcut_cb_t)(kbd_shortcut_t sc);
+void kbd_set_shortcut_cb(kbd_shortcut_cb_t cb);
+
 /* Queue of LVGL key codes for the keypad indev (read by LVGL's indev task). */
 QueueHandle_t kbd_key_queue(void);

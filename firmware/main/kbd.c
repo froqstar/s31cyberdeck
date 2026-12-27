@@ -80,6 +80,7 @@ static const keymap_t KEYMAP[] = {
 static QueueHandle_t s_key_q;
 static kbd_term_cb_t s_term_cb;
 static kbd_scroll_cb_t s_scroll_cb;
+static kbd_shortcut_cb_t s_shortcut_cb;
 static volatile bool s_overlay = false;
 
 /* Shared decode state: consecutive-report diff (press/release) for every
@@ -93,9 +94,10 @@ static SemaphoreHandle_t s_dec_mutex;
  * the callbacks (LVGL key queue, term/scroll cbs) must not block the producer
  * task (USB HID driver / UART). */
 typedef struct {
-    enum { ACT_KEY, ACT_TERM, ACT_SCROLL } kind;
+    enum { ACT_KEY, ACT_TERM, ACT_SCROLL, ACT_SHORTCUT } kind;
     uint32_t key;          /* ACT_KEY */
     int dir, page;         /* ACT_SCROLL */
+    kbd_shortcut_t sc;     /* ACT_SHORTCUT */
     uint8_t bytes[4];      /* ACT_TERM */
     int nbytes;
 } kbd_act_t;
@@ -103,6 +105,7 @@ typedef struct {
 
 static uint32_t decode_overlay(uint8_t usage, uint8_t mods);
 static int decode_terminal(uint8_t usage, uint8_t mods, uint8_t *out, int outmax);
+static kbd_shortcut_t decode_shortcut(uint8_t usage, uint8_t mods);
 
 static void collect_report(kbd_act_t *acts, int *n_act, const uint8_t r[8],
                            const uint8_t prev[8])
@@ -139,6 +142,17 @@ static void collect_report(kbd_act_t *acts, int *n_act, const uint8_t r[8],
             a->kind = ACT_KEY;
             a->key = code;
         } else {
+            /* Global shortcuts first: Ctrl+T/W, Super+L, Ctrl+Tab,
+             * Alt+Tab (view switch) — the terminal must not see these bytes.
+             * Boot-protocol reports carry no auto-repeat: one step per tap. */
+            kbd_shortcut_t sc =
+                s_shortcut_cb ? decode_shortcut(u, mods) : KBD_SC_NONE;
+            if (sc != KBD_SC_NONE) {
+                a->kind = ACT_SHORTCUT;
+                a->sc = sc;
+                (*n_act)++;
+                continue;
+            }
             /* Shift+arrows/PgUp/PgDn scroll the terminal (currently a no-op —
              * scrollback is a future feature) instead of the cursor sequence. */
             int dir = 0, page = 0;
@@ -184,6 +198,11 @@ static void dispatch_acts(const kbd_act_t *acts, int n_act)
                 s_scroll_cb(a->dir, a->page);
             }
             break;
+        case ACT_SHORTCUT:
+            if (s_shortcut_cb) {
+                s_shortcut_cb(a->sc);
+            }
+            break;
         case ACT_TERM:
             if (s_term_cb) {
                 s_term_cb(a->bytes, a->nbytes);
@@ -227,6 +246,11 @@ void kbd_set_term_cb(kbd_term_cb_t cb)
 void kbd_set_scroll_cb(kbd_scroll_cb_t cb)
 {
     s_scroll_cb = cb;
+}
+
+void kbd_set_shortcut_cb(kbd_shortcut_cb_t cb)
+{
+    s_shortcut_cb = cb;
 }
 
 static const keymap_t *find_key(uint8_t usage)
@@ -279,6 +303,41 @@ static int decode_terminal(uint8_t usage, uint8_t mods, uint8_t *out, int outmax
     case U_PGDN:  if (outmax >= 4) { memcpy(out, "\x1b[6~", 4); return 4; } return 0;
     default: return 0;
     }
+}
+
+/* Terminal-mode: global shortcut chords (checked BEFORE the terminal decode,
+ * terminal mode only — overlay mode routes to the LVGL group instead).
+ * Non-matching chords fall through to the terminal as before (Ctrl+L still
+ * sends 0x0C; only Super+L is swallowed, which Super+anything dropped
+ * already). */
+static kbd_shortcut_t decode_shortcut(uint8_t usage, uint8_t mods)
+{
+    if (mods & (MOD_LGUI | MOD_RGUI)) {
+        if (usage == 0x0F) { /* 'l' */
+            return KBD_SC_LOCK;
+        }
+        return KBD_SC_NONE; /* other Super chords: terminal drops them too */
+    }
+    if (mods & MOD_CTRL) {
+        if (mods & MOD_ALT) {
+            return KBD_SC_NONE; /* AltGr (Ctrl+Alt on EU layouts): let the
+                                 * Alt branch / terminal see it */
+        }
+        if (usage == 0x17) { /* 't' */
+            return KBD_SC_NEW_TAB;
+        }
+        if (usage == 0x1A) { /* 'w' */
+            return KBD_SC_CLOSE_TAB;
+        }
+        if (usage == U_TAB) {
+            return (mods & MOD_SHIFT) ? KBD_SC_TAB_PREV : KBD_SC_TAB_NEXT;
+        }
+        return KBD_SC_NONE;
+    }
+    if ((mods & MOD_ALT) && usage == U_TAB) {
+        return KBD_SC_SWITCH_VIEW; /* dual view only; no-op in single */
+    }
+    return KBD_SC_NONE;
 }
 
 /* Overlay-mode: one keycode press → LVGL key code (0 = drop). */

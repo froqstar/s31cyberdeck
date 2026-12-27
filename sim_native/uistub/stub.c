@@ -65,6 +65,7 @@ void kbd_start(void) {}
 void kbd_set_overlay_mode(bool overlay) { (void)overlay; }
 void kbd_set_term_cb(kbd_term_cb_t cb) { (void)cb; }
 void kbd_set_scroll_cb(kbd_scroll_cb_t cb) { (void)cb; }
+void kbd_set_shortcut_cb(kbd_shortcut_cb_t cb) { (void)cb; }
 QueueHandle_t kbd_key_queue(void)
 {
     static QueueHandle_t q = NULL;

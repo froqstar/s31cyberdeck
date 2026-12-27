@@ -384,6 +384,9 @@ static void activate_tab(int idx);
 static void close_tab(int idx);
 static int find_tab_by_tid(int host, int tid);
 static void set_overlay(bool on);
+static void close_selected(void);
+static void cycle_tab(int dir);
+static void switch_view(void);
 static void dd_back_cb(lv_event_t *e);
 static void font_lbl_update(void);
 static void open_kill_confirm(kill_ctx_t ctx, int host, const char *sess, int tab);
@@ -404,19 +407,80 @@ static void tab_click_cb(lv_event_t *e)
     if (idx < 0 || idx >= n_tabs) {
         return;
     }
-    if (sel_tab == idx) {
-        /* close tab: tmux sessions ask detach-vs-kill (shell tabs close
-         * silently — nothing remote to kill); last tab of a host drops the
-         * SSH conn via the refcount */
-        if (tabs[idx].tmux) {
-            open_kill_confirm(KC_TABKILL, tabs[idx].host, tabs[idx].sess,
-                              tabs[idx].tid);
-        } else {
-            close_tab(idx);
-        }
+    if (idx == sel_tab) {
+        close_selected();
     } else {
         activate_tab(idx);
     }
+}
+
+/* Close the SELECTED tab: tmux sessions ask detach-vs-kill (shell tabs close
+ * silently — nothing remote to kill); last tab of a host drops the SSH conn
+ * via the refcount. Shared by the tab click (2nd click) and Ctrl+W. */
+static void close_selected(void)
+{
+    int idx = sel_tab;
+    if (idx < 0 || idx >= n_tabs) {
+        return;
+    }
+    if (tabs[idx].tmux) {
+        open_kill_confirm(KC_TABKILL, tabs[idx].host, tabs[idx].sess,
+                          tabs[idx].tid);
+    } else {
+        close_tab(idx);
+    }
+}
+
+/* Cycle the tab of the FOCUSED view (cur_pane) with wrap-around —
+ * Ctrl+Tab / Ctrl+Shift+Tab. Starts from the selected tab when it is in the
+ * focused pane, else from that pane's shown tab. */
+static void cycle_tab(int dir)
+{
+    int p = cur_pane;
+    int idx[MAX_TABS], cnt = 0;
+    for (int i = 0; i < n_tabs; i++) {
+        if (tabs[i].pane == p) {
+            idx[cnt++] = i;
+        }
+    }
+    if (cnt == 0) {
+        return;
+    }
+    int pos = 0; /* default: first tab of the pane */
+    for (int k = 0; k < cnt; k++) {
+        if (idx[k] == sel_tab || idx[k] == active_tab[p]) {
+            pos = k;
+            break;
+        }
+    }
+    int np = (pos + dir) % cnt;
+    if (np < 0) {
+        np += cnt;
+    }
+    activate_tab(idx[np]);
+}
+
+/* Alt+Tab: focus the OTHER view in split mode (no-op in single view). The
+ * focus moves so Ctrl+Tab / Ctrl+T / Ctrl+W act on it. */
+static void switch_view(void)
+{
+    if (!split_mode) {
+        return;
+    }
+    int p = 1 - cur_pane;
+    int idx = active_tab[p];
+    if (idx >= 0) {
+        activate_tab(idx); /* sets cur_pane, sel_tab, route, bars */
+        return;
+    }
+    /* empty pane: focus it, nothing selected */
+    cur_pane = p;
+    sel_tab = -1;
+    route_update();
+    rebuild_bar(0);
+    rebuild_bar(1);
+    update_active_pane();
+    font_lbl_update();
 }
 
 static void rebuild_bar(int p)
@@ -2617,6 +2681,45 @@ static void kbd_scroll_cb(int dir, int page)
     lvgl_display_unlock();
 }
 
+/* Global shortcuts (kbd task, like kbd_scroll_cb): Super+L lock, Ctrl+T new
+ * tab dropdown in the focused view, Ctrl+W close selected tab, Ctrl(+Shift)
+ * +Tab cycle the focused view's tabs, Alt+Tab switch view. Terminal mode
+ * only — a prompt/dropdown/lock sets overlay mode, so it swallows the chords
+ * first. */
+static void kbd_shortcut_cb(kbd_shortcut_t sc)
+{
+    if (sc == KBD_SC_LOCK) {
+        /* ui_lock_show() takes the display lock itself */
+        ui_lock_show();
+        return;
+    }
+    if (!lvgl_display_lock(100)) {
+        return;
+    }
+    switch (sc) {
+    case KBD_SC_NEW_TAB:
+        route_update();
+        update_active_pane();
+        open_host_dropdown(cur_pane);
+        break;
+    case KBD_SC_CLOSE_TAB:
+        close_selected();
+        break;
+    case KBD_SC_TAB_NEXT:
+        cycle_tab(+1);
+        break;
+    case KBD_SC_TAB_PREV:
+        cycle_tab(-1);
+        break;
+    case KBD_SC_SWITCH_VIEW:
+        switch_view();
+        break;
+    default:
+        break;
+    }
+    lvgl_display_unlock();
+}
+
 void ui_init(void)
 {
     /* The lvgl worker is already live (display_init started it): build the
@@ -2638,6 +2741,7 @@ void ui_init(void)
 
     kbd_set_term_cb(kbd_term_cb);
     kbd_set_scroll_cb(kbd_scroll_cb);
+    kbd_set_shortcut_cb(kbd_shortcut_cb);
 
     build_ui();
 
