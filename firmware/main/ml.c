@@ -51,10 +51,11 @@ static void ml_refresh_hosts(microlink_t *ml)
     }
     ssh_host_t hosts[ML_HOST_MAX];
     int n = 0;
+    /* Scan the WHOLE peer table; ML_HOST_MAX clamps the output (n), not the
+     * scan window — clamping the input here meant only the first few table
+     * entries were ever examined, and any online peer beyond that window
+     * (e.g. froqcentre at position 7) never made the list. */
     int count = microlink_get_peer_count(ml);
-    if (count > ML_HOST_MAX) {
-        count = ML_HOST_MAX;
-    }
     const char *prefix = CONFIG_CYBERDECK_PEER_PREFIX;
     for (int i = 0; i < count && n < ML_HOST_MAX; i++) {
         microlink_peer_info_t pi;

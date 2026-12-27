@@ -36,7 +36,9 @@ typedef struct {
 #define SSH_HOST_NAME_MAX 64
 #define SSH_HOST_ADDR_MAX 24
 #define SSH_HOST_USER_MAX 64
-#define SSHM_MAX_HOSTS 4 /* runtime host-list cap; ml.c fills up to this many */
+#define SSHM_MAX_HOSTS 8 /* runtime host-list cap; ml.c fills up to this many.
+                          * ~70 KB PSRAM per slot (pend/list/queue) + 64 KB task
+                          * stack while connected; 8 covers a whole tailnet. */
 
 /* One SSH host. Filled at runtime from the tailnet peer table (ml.c ->
  * sshm_set_hosts). The deck authenticates with its on-device key, so there
