@@ -78,7 +78,7 @@ Single view (1024×600)              Split view (2× 512×600)
 - Click an **unknown** network → **password dialog**: SSID label, password `lv_textarea` (password mode), Connect/Cancel pinned to the bottom. Connect → stores the network as known and connects.
 
 ### 3.7 Device password lock (boot / wake)
-- If a device password is stored in NVS (provisioning, §3.1 wizard), every boot shows a **fullscreen lock screen** before the UI: a grey ring with one lit 23% (83°) accent segment — no text field, no mask, nothing that leaks the password length.
+- If a device password is stored in NVS (provisioning, §3.1 wizard), every boot shows a **fullscreen lock screen** before the UI: a grey ring with one lit 23% (83°) accent segment — no text field, no mask, nothing that leaks the password length. The ring starts empty; the first keypress lights the first segment.
 - Every keypress (chars **and** backspace alike) jumps the lit segment to a new random angle: keystroke feedback with zero information about count or position. The chars themselves live in an invisible one-line `lv_textarea` (input sink, password mode, printable-ASCII accepted chars) that stays focused; Enter verifies against NVS.
 - All keyboard input is consumed by the lock field (kbd overlay mode + dedicated LVGL group; the indev points at the lock group, so no UI widget or terminal can receive keys). Wrong password + Enter → the field clears (segment stays lit); correct + Enter → the lock closes and the normal UI takes over.
 - Wake from sleep calls `ui_lock_show()` (same screen, idempotent); deep sleep reboots → the boot check covers it. The provisioning wizard takes precedence while provisioning is incomplete.

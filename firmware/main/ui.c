@@ -1769,9 +1769,10 @@ static void prov_poll(void)
  * consumes all keyboard input until the password is confirmed with Enter.
  *
  * Design: no visible text field — a password mask would leak the character
- * count. Instead a grey ring with ONE lit 23% (83°) accent segment: every
- * keypress (chars and backspace alike) jumps the segment to a new random
- * angle, so each keystroke gets feedback without revealing length or
+ * count. Instead a grey ring with ONE lit 23% (83°) accent segment. The ring
+ * starts empty; the first keypress lights the first segment and every
+ * keypress after (chars and backspace alike) jumps the segment to a new
+ * random angle, so each keystroke gets feedback without revealing length or
  * position. The chars live in an invisible one-line textarea (input sink,
  * password mode) that stays focused; Enter verifies against NVS.
  * Wrong password: the field clears (segment stays lit).
@@ -1780,8 +1781,8 @@ static void prov_poll(void)
 
 #define LOCK_FIELD_W 320   /* invisible textarea: input sink only */
 #define LOCK_SEG_DEG 83    /* lit segment: 23% of 360° */
-#define LOCK_RING_R   150  /* outer radius, px */
-#define LOCK_RING_W   26   /* ring thickness, px */
+#define LOCK_RING_R   120  /* outer radius, px */
+#define LOCK_RING_W   13   /* ring thickness, px */
 #define LOCK_TRACK    lv_color_hex(0x555a61) /* unlit ring, grey */
 
 /* Printable ASCII only — the textarea would otherwise insert control chars
@@ -1796,7 +1797,7 @@ static lv_obj_t *lock_win = NULL;
 static lv_obj_t *lock_in = NULL;
 static lv_obj_t *lock_ring = NULL;
 static lv_group_t *s_lock_grp = NULL;
-static uint32_t lock_seg_start = 0; /* lit segment start angle, deg (0 = 3 o'clock) */
+static int32_t lock_seg_start = -1; /* lit segment start angle, deg; -1 = none yet */
 
 bool ui_lock_active(void)
 {
@@ -1855,10 +1856,12 @@ static void lock_draw_cb(lv_event_t *e)
     dsc.end_angle = 360;
     lv_draw_arc(layer, &dsc);
 
-    dsc.color = C_ACCENT; /* the lit 23% segment (renderer wraps past 360°) */
-    dsc.start_angle = lock_seg_start;
-    dsc.end_angle = lock_seg_start + LOCK_SEG_DEG;
-    lv_draw_arc(layer, &dsc);
+    if (lock_seg_start >= 0) { /* empty ring until the first keypress */
+        dsc.color = C_ACCENT; /* the lit 23% segment (renderer wraps past 360°) */
+        dsc.start_angle = lock_seg_start;
+        dsc.end_angle = lock_seg_start + LOCK_SEG_DEG;
+        lv_draw_arc(layer, &dsc);
+    }
 }
 
 /* Any keypress (except Enter) jumps the lit segment to a random angle. */
@@ -1927,7 +1930,6 @@ static void lock_open(void)
         lock_seeded = true;
         srand((unsigned)esp_timer_get_time()); /* newlib rand() is deterministic */
     }
-    lock_seg_start = rand() % 360;
     lv_indev_set_group(s_indev, s_lock_grp);
     lv_group_focus_obj(lock_in);
     kbd_set_overlay_mode(true); /* keys go to LVGL only; terminal input dead */
