@@ -30,6 +30,11 @@
  * Per-tab font size (needs --split for a tab): steps the selected tab's font
  * one size per step and dumps /tmp/opencode/fontstepNN.ppm for each:
  *   --png base.ppm --split s0 --fontstep 4
+ *
+ * Close-fallback regression: split demo (alpha|beta) + gamma added to pane 0,
+ * all fed, then the shown pane-0 tab (gamma) is closed — pane 0 must show the
+ * fallback tab's content (alpha), not a black pane:
+ *   --png fb.ppm --prov deck,secret --closefallback
  */
 #include <getopt.h>
 #include <stdbool.h>
@@ -158,6 +163,7 @@ int main(int argc, char **argv)
     const char *steps_file = NULL; /* hex-per-line cursor/redraw repro */
     const char *steps_out = "/tmp/opencode/kbdstep";
     int fontstep = 0; /* step the selected tab's font N times, PPM each step */
+    bool closefallback = false;
     bool dump0 = false;
     bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
     bool show_dd = false;
@@ -186,10 +192,11 @@ int main(int argc, char **argv)
         {"steps",   required_argument, 0, 'i'},
         {"steps-out", required_argument, 0, 'I'},
         {"fontstep", required_argument, 0, 'F'},
+        {"closefallback", no_argument, 0, 'Q'},
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:X:i:I:F:", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:X:i:I:F:Q", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -214,6 +221,7 @@ int main(int argc, char **argv)
         case 'i': steps_file = optarg; break;
         case 'I': steps_out = optarg; break;
         case 'F': fontstep = atoi(optarg); break;
+        case 'Q': closefallback = true; break;
         }
     }
 
@@ -278,7 +286,8 @@ int main(int argc, char **argv)
         /* Overlay renders (--dd/--ddsess/--sshkey) sit on the normal UI:
          * get past the lock screen (stored password) first, like the steps
          * path does. */
-        if ((show_dd || ddsess_arg || sshkey) && ui_lock_active()) {
+        if ((show_dd || ddsess_arg || sshkey || closefallback) &&
+            ui_lock_active()) {
             for (const char *p = prov_password(); *p; p++) {
                 send_key((uint32_t)(unsigned char)*p);
             }
@@ -368,6 +377,7 @@ int main(int argc, char **argv)
     bool ddsess_sent = false, ddsesskill_sent = false;
     bool split_sent = false, feed_sent = false;
     bool fontstep_sent = false;
+    bool closefb_sent = false;
     for (;;) {
         double el = (double)(esp_timer_get_time() - t0) / 1e6;
         if (type_arg && !type_sent && el > 0.4) {
@@ -499,6 +509,37 @@ int main(int argc, char **argv)
                     char path[160];
                     snprintf(path, sizeof(path), "/tmp/opencode/fontstep%02d.ppm", k);
                     dump_ppm(path);
+                }
+                lvgl_display_unlock();
+            }
+        }
+        if (closefallback && !closefb_sent && el > 1.2) {
+            /* Pane 0 gets alpha + gamma (gamma shown), pane 1 beta. Close the
+             * shown pane-0 tab: pane 0 must fall back to alpha's content. */
+            closefb_sent = true;
+            if (lvgl_display_lock(100)) {
+                ui_sim_split_demo("alpha", "beta");
+                ui_sim_add_tab(0, "gamma");
+                const char *content[3] = {
+                    "CONTENT-OF-ALPHA\r\n",
+                    "CONTENT-OF-BETA\r\n",
+                    "CONTENT-OF-GAMMA\r\n",
+                };
+                for (int i = 0; i < 3; i++) {
+                    term_t *t = ui_sim_tab_term(i);
+                    if (t) {
+                        term_feed(t, (const uint8_t *)content[i],
+                                  (int)strlen(content[i]));
+                    }
+                }
+                for (int i = 0; i < 8; i++) {
+                    usleep(6000);
+                    lv_timer_handler();
+                }
+                ui_sim_close_tab(2); /* the shown pane-0 tab */
+                for (int i = 0; i < 8; i++) {
+                    usleep(6000);
+                    lv_timer_handler();
                 }
                 lvgl_display_unlock();
             }

@@ -549,6 +549,7 @@ static void close_tab(int idx)
     if (idx < 0 || idx >= n_tabs) {
         return;
     }
+    int p = tabs[idx].pane;
     sshm_close_tab(tabs[idx].host, tabs[idx].tid);
     if (tabs[idx].term) {
         term_destroy(tabs[idx].term);
@@ -564,10 +565,39 @@ static void close_tab(int idx)
         }
     }
     route_update();
+    bool was_sel = (sel_tab == idx);
     if (sel_tab == idx) {
         sel_tab = -1;
     } else if (sel_tab > idx) {
         sel_tab--;
+    }
+    /* the closed tab was the pane's shown one: fall back to the next tab
+     * still in the pane so it doesn't stay black until the next click */
+    if (active_tab[p] < 0 && n_tabs > 0) {
+        int fb = -1;
+        for (int i = idx; i < n_tabs; i++) {
+            if (tabs[i].pane == p) {
+                fb = i;
+                break;
+            }
+        }
+        if (fb < 0) { /* closed tab was the pane's last: use the one before */
+            for (int i = n_tabs - 1; i >= 0; i--) {
+                if (tabs[i].pane == p) {
+                    fb = i;
+                    break;
+                }
+            }
+        }
+        if (fb >= 0) {
+            active_tab[p] = fb;
+            if (was_sel) {
+                sel_tab = fb;
+            }
+        } else {
+            /* pane emptied: overdraw the destroyed widget's old pixels */
+            lv_obj_invalidate(termbox[p]);
+        }
     }
     rebuild_bar(0);
     rebuild_bar(1);
@@ -746,6 +776,18 @@ void ui_sim_sessions(const char *const *names, int n)
 void ui_sim_kill_confirm(const char *name)
 {
     open_kill_confirm(KC_KILL, dd_hi, name ? name : "main", -1);
+}
+
+/* Sim-only: add/close tabs through the real paths (add_tab queues an
+ * sshm_open_tab the harness never services; close_tab drops the refcount). */
+void ui_sim_add_tab(int pane, const char *sess)
+{
+    add_tab(0, sess ? sess : "shell", pane, true);
+}
+
+void ui_sim_close_tab(int idx)
+{
+    close_tab(idx);
 }
 
 static void move_tab(int dir)

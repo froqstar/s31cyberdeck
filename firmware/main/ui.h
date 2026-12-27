@@ -48,3 +48,8 @@ void ui_sim_sessions(const char *const *names, int n);
 
 /* Sim-only: open the kill-confirm panel for `name` over the current screen. */
 void ui_sim_kill_confirm(const char *name);
+
+/* Sim-only: add a tab through the real add path (no SSH I/O in the harness)
+ * and close the tab at idx through the real close path. */
+void ui_sim_add_tab(int pane, const char *sess);
+void ui_sim_close_tab(int idx);
