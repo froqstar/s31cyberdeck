@@ -26,6 +26,10 @@
  * Split-view hero render (two demo tabs, no SSH; content fed from capture
  * files — see ui_sim_split_demo in ui.c):
  *   --png hero.ppm --hosts a,b --split s0,s1 --feed0 fastfetch.bin --feed1 btop.bin
+ *
+ * Per-tab font size (needs --split for a tab): steps the selected tab's font
+ * one size per step and dumps /tmp/opencode/fontstepNN.ppm for each:
+ *   --png base.ppm --split s0 --fontstep 4
  */
 #include <getopt.h>
 #include <stdbool.h>
@@ -153,6 +157,7 @@ int main(int argc, char **argv)
     const char *grid1 = NULL; /* same for tab 1 */
     const char *steps_file = NULL; /* hex-per-line cursor/redraw repro */
     const char *steps_out = "/tmp/opencode/kbdstep";
+    int fontstep = 0; /* step the selected tab's font N times, PPM each step */
     bool dump0 = false;
     bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
     bool show_dd = false;
@@ -180,10 +185,11 @@ int main(int argc, char **argv)
         {"dump0",   no_argument,       0, 'X'},
         {"steps",   required_argument, 0, 'i'},
         {"steps-out", required_argument, 0, 'I'},
+        {"fontstep", required_argument, 0, 'F'},
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:X:i:I:", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:X:i:I:F:", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -207,6 +213,7 @@ int main(int argc, char **argv)
         case 'X': dump0 = true; break;
         case 'i': steps_file = optarg; break;
         case 'I': steps_out = optarg; break;
+        case 'F': fontstep = atoi(optarg); break;
         }
     }
 
@@ -360,6 +367,7 @@ int main(int argc, char **argv)
     bool dd_sent = false;
     bool ddsess_sent = false, ddsesskill_sent = false;
     bool split_sent = false, feed_sent = false;
+    bool fontstep_sent = false;
     for (;;) {
         double el = (double)(esp_timer_get_time() - t0) / 1e6;
         if (type_arg && !type_sent && el > 0.4) {
@@ -477,6 +485,22 @@ int main(int argc, char **argv)
             feed_file(feed1, 1);
             if (dump0) {
                 term_dump_grid(ui_sim_tab_term(0));
+            }
+        }
+        if (fontstep && !fontstep_sent && el > 1.4) {
+            fontstep_sent = true;
+            if (lvgl_display_lock(100)) {
+                for (int k = 0; k < fontstep; k++) {
+                    ui_sim_step_font(+1);
+                    for (int i = 0; i < 8; i++) {
+                        usleep(6000);
+                        lv_timer_handler();
+                    }
+                    char path[160];
+                    snprintf(path, sizeof(path), "/tmp/opencode/fontstep%02d.ppm", k);
+                    dump_ppm(path);
+                }
+                lvgl_display_unlock();
             }
         }
         if (wifi && !wifi_set && el > 1.5) {

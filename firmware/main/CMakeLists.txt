@@ -14,8 +14,11 @@ idf_component_register(
         "ui.c"
         "fonts/mdi.c"
         "fonts/mdi_big.c"
-        "fonts/spleen16.c"
         "fonts/spleen12.c"
+        "fonts/spleen14.c"
+        "fonts/spleen16.c"
+        "fonts/spleen18.c"
+        "fonts/spleen20.c"
     INCLUDE_DIRS "."
     REQUIRES
         microlink

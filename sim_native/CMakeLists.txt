@@ -60,8 +60,11 @@ add_executable(cyberdeck_sim
     ${MAIN_DIR}/sshmgr.c
     ${MAIN_DIR}/perf.c
     ${MAIN_DIR}/term.c
-    ${MAIN_DIR}/fonts/spleen16.c
     ${MAIN_DIR}/fonts/spleen12.c
+    ${MAIN_DIR}/fonts/spleen14.c
+    ${MAIN_DIR}/fonts/spleen16.c
+    ${MAIN_DIR}/fonts/spleen18.c
+    ${MAIN_DIR}/fonts/spleen20.c
     ${SIM_DIR}/shim/shim.c
     ${SIM_DIR}/uistub/stub.c
     ${SIM_DIR}/main_sim.c
@@ -99,8 +102,11 @@ add_executable(cyberdeck_sim_ui
     ${MAIN_DIR}/sshmgr.c
     ${MAIN_DIR}/perf.c
     ${MAIN_DIR}/term.c
-    ${MAIN_DIR}/fonts/spleen16.c
     ${MAIN_DIR}/fonts/spleen12.c
+    ${MAIN_DIR}/fonts/spleen14.c
+    ${MAIN_DIR}/fonts/spleen16.c
+    ${MAIN_DIR}/fonts/spleen18.c
+    ${MAIN_DIR}/fonts/spleen20.c
     ${MAIN_DIR}/fonts/mdi.c
     ${MAIN_DIR}/fonts/mdi_big.c
     ${SIM_DIR}/shim/shim.c

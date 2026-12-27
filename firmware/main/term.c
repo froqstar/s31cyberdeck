@@ -1354,16 +1354,14 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
     if (cols <= 0 || rows <= 0) {
         return;
     }
-    /* Preserve content across a resize (pane move / split toggle): copy the
-     * old grid into the new buffers, clear only what's new.
-     * Old free-and-rezero wiped the screen and made moved tabs look dead. */
+    /* Preserve content across a resize (pane move / split toggle / font
+     * change): copy the old grid into the new buffers, clear only what's new.
+     * The copy must happen BEFORE the old buffers are freed: alloc_cells can
+     * hand back the very blocks just freed (same size class), and copying
+     * after the free then reads blanks/garbage. */
     int ocols = t->cols, orows = t->rows;
     cell_t *oc = t->cells, *oa = t->cells_alt;
     int ocx = t->cx, ocy = t->cy;
-    t->cells = NULL;
-    t->cells_alt = NULL;
-    heap_caps_free(oc);
-    heap_caps_free(oa);
     t->font = font;
     lv_font_glyph_dsc_t d;
     lv_font_get_glyph_dsc(font, &d, 'M', 'M');
@@ -1388,6 +1386,8 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
             memcpy(&t->cells_alt[y * cols], &oa[y * ocols], (size_t)cc * sizeof(cell_t));
         }
     }
+    heap_caps_free(oc);
+    heap_caps_free(oa);
     t->cx = ocx < cols ? ocx : cols - 1;
     t->cy = ocy < rows ? ocy : rows - 1;
     t->pen_fg = t->fg_def;

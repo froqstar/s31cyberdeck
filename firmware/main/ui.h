@@ -39,6 +39,10 @@ term_t *ui_sim_tab_term(int idx);
 /* Sim-only: force a tab's grid (e.g. deck's 128x36) before feeding. */
 void ui_sim_set_grid(int idx, int cols, int rows);
 
+/* Sim-only: step the selected tab's terminal font size (12..20 px, same path
+ * as the top-bar −/+ buttons). */
+void ui_sim_step_font(int dir);
+
 /* Sim-only: open the tmux session picker with `names` (n entries, no SSH). */
 void ui_sim_sessions(const char *const *names, int n);
 

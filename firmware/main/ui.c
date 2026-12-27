@@ -31,6 +31,9 @@
 #include "term.h"
 
 extern const lv_font_t font_spleen16;
+extern const lv_font_t font_spleen14;
+extern const lv_font_t font_spleen18;
+extern const lv_font_t font_spleen20;
 extern const lv_font_t font_spleen12;
 extern const lv_font_t font_mdi;
 extern const lv_font_t font_mdi_big;
@@ -73,6 +76,7 @@ typedef struct {
     int pane;
     term_t *term;
     bool tmux; /* false = plain ssh shell: closes without the kill prompt */
+    uint8_t font_px; /* terminal font size; in-memory only (tabs are ephemeral) */
 } tab_t;
 
 static tab_t tabs[MAX_TABS];
@@ -117,6 +121,7 @@ static lv_group_t *grp;
 static lv_obj_t *ssid_lbl = NULL, *wifi_lbl = NULL, *volt_lbl = NULL;
 static lv_obj_t *cpu_lbl = NULL;
 static lv_obj_t *bright_lbl = NULL;
+static lv_obj_t *font_lbl = NULL;
 
 /* dropdown state */
 typedef enum { DD_HOSTS, DD_AWAIT, DD_SESS } dd_state_t;
@@ -194,22 +199,56 @@ static lv_font_t *term_font(int p)
     return (split_mode) ? (lv_font_t *)&font_spleen12 : ui_font();
 }
 
-static void term_grid(int p, int *cols, int *rows)
+/* Terminal font sizes a tab can be set to. 14/18/20 are rasterized from the
+ * 8x16 Spleen outlines (uniform 0.875/1.125/1.25 scale → 7x14/9x18/10x20). */
+typedef struct {
+    uint8_t px;
+    const lv_font_t *font;
+} term_font_t;
+static const term_font_t TERM_FONTS[] = {
+    {12, &font_spleen12}, {14, &font_spleen14}, {16, &font_spleen16},
+    {18, &font_spleen18}, {20, &font_spleen20},
+};
+#define TERM_FONT_COUNT ((int)(sizeof(TERM_FONTS) / sizeof(TERM_FONTS[0])))
+
+static const lv_font_t *font_for_px(uint8_t px)
+{
+    for (int i = 0; i < TERM_FONT_COUNT; i++) {
+        if (TERM_FONTS[i].px == px) {
+            return TERM_FONTS[i].font;
+        }
+    }
+    return &font_spleen16;
+}
+
+static const lv_font_t *tab_font(int idx)
+{
+    if (idx < 0 || idx >= n_tabs) {
+        return term_font(0);
+    }
+    return font_for_px(tabs[idx].font_px);
+}
+
+static uint8_t default_font_px(void)
+{
+    return split_mode ? 12 : 16; /* keep the old pane-wide behaviour */
+}
+
+static void term_grid_font(int pane, const lv_font_t *f, int *cols, int *rows)
 {
     /* Measure BOTH dimensions from the ACTUAL widget: the constant arithmetic
      * (HOR/2, VER - bars) drifts from the real flex layout — content came out
      * 557 not 568 (rows hid behind the tab bar) and 507 not 512 (the last
      * column clipped: hermes' box right border cut off). Force layout first
      * so mid-toggle relayout is measured, not guessed. */
-    const lv_font_t *f = term_font(p);
     lv_font_glyph_dsc_t d;
     lv_font_get_glyph_dsc(f, &d, 'M', 'M');
     int cw = d.adv_w > 0 ? d.adv_w : 8;
     int lh = lv_font_get_line_height(f);
-    lv_obj_update_layout(termbox[p]);
-    int w = lv_obj_get_width(termbox[p]);
+    lv_obj_update_layout(termbox[pane]);
+    int w = lv_obj_get_width(termbox[pane]);
     *cols = w > 0 ? w / cw : (split_mode ? HOR / 2 : HOR) / cw;
-    int h = lv_obj_get_height(termbox[p]);
+    int h = lv_obj_get_height(termbox[pane]);
     *rows = h > 0 ? h / lh : (VER - TOPBAR_H - TB_GAP - TABBAR_H - 3) / lh;
 }
 
@@ -346,6 +385,7 @@ static void close_tab(int idx);
 static int find_tab_by_tid(int host, int tid);
 static void set_overlay(bool on);
 static void dd_back_cb(lv_event_t *e);
+static void font_lbl_update(void);
 static void open_kill_confirm(kill_ctx_t ctx, int host, const char *sess, int tab);
 
 /* ---- tab bar ---- */
@@ -436,6 +476,7 @@ static void activate_tab(int idx)
     rebuild_bar(1);
     show_term(p);
     update_active_pane();
+    font_lbl_update();
 }
 
 static void close_tab(int idx)
@@ -468,6 +509,7 @@ static void close_tab(int idx)
     show_term(0);
     show_term(1);
     update_active_pane();
+    font_lbl_update();
 }
 
 static int find_tab_by_tid(int host, int tid)
@@ -504,9 +546,10 @@ static void add_tab(int hi, const char *session, int p, bool tmux)
     tabs[n_tabs].tmux = tmux;
     snprintf(tabs[n_tabs].sess, sizeof(tabs[n_tabs].sess), "%s",
              tmux ? session : "shell");
+    tabs[n_tabs].font_px = default_font_px();
     int cols, rows;
-    term_grid(p, &cols, &rows);
-    tabs[n_tabs].term = term_create(termbox[p], cols, rows, term_font(p));
+    term_grid_font(p, tab_font(n_tabs), &cols, &rows);
+    tabs[n_tabs].term = term_create(termbox[p], cols, rows, tab_font(n_tabs));
     n_tabs++;
     activate_tab(n_tabs - 1);
     if (!sshm_open_tab(hi, tabs[n_tabs - 1].tid, tmux ? session : NULL, cols,
@@ -544,11 +587,11 @@ static void split_toggle_cb(lv_event_t *e)
     }
     int cols, rows;
     for (int i = 0; i < n_tabs; i++) {
-        term_grid(tabs[i].pane, &cols, &rows);
+        term_grid_font(tabs[i].pane, tab_font(i), &cols, &rows);
         if (!split_mode) {
             lv_obj_set_parent(term_obj(tabs[i].term), termbox[0]);
         }
-        term_set_grid(tabs[i].term, cols, rows, term_font(tabs[i].pane));
+        term_set_grid(tabs[i].term, cols, rows, tab_font(i));
         sshm_resize_tab(tabs[i].host, tabs[i].tid, cols, rows);
     }
     rebuild_bar(0);
@@ -556,6 +599,7 @@ static void split_toggle_cb(lv_event_t *e)
     show_term(0);
     show_term(1);
     update_active_pane();
+    font_lbl_update();
 }
 
 /* ---- UI sim hook ---- */
@@ -582,9 +626,10 @@ int ui_sim_split_demo(const char *s0, const char *s1)
         tabs[i].term = NULL;
         tabs[i].tmux = true; /* demo tabs are named tmux sessions */
         snprintf(tabs[i].sess, sizeof(tabs[i].sess), "%s", q ? s1 : s0);
+        tabs[i].font_px = default_font_px();
         int cols, rows;
-        term_grid(q, &cols, &rows);
-        tabs[i].term = term_create(termbox[q], cols, rows, term_font(q));
+        term_grid_font(q, tab_font(i), &cols, &rows);
+        tabs[i].term = term_create(termbox[q], cols, rows, tab_font(i));
         n_tabs++;
     }
     active_tab[0] = 0;
@@ -597,8 +642,9 @@ int ui_sim_split_demo(const char *s0, const char *s1)
     show_term(0);
     show_term(1);
     update_active_pane();
+    font_lbl_update();
     int c, r;
-    term_grid(0, &c, &r);
+    term_grid_font(0, tab_font(0), &c, &r);
     fprintf(stderr, "sim split demo: %d tabs, grid %dx%d\n", n_tabs, c, r);
     return n_tabs;
 }
@@ -613,7 +659,8 @@ void ui_sim_set_grid(int idx, int cols, int rows)
     if (idx < 0 || idx >= n_tabs || !tabs[idx].term) {
         return;
     }
-    term_set_grid(tabs[idx].term, cols, rows, term_font(tabs[idx].pane));
+    term_grid_font(tabs[idx].pane, tab_font(idx), &cols, &rows);
+    term_set_grid(tabs[idx].term, cols, rows, tab_font(idx));
 }
 
 /* Sim-only: fill the session list and open the tmux dropdown (host 0, pane 0)
@@ -670,9 +717,9 @@ static void move_tab(int dir)
     t.pane = 1 - p;
     tabs[n_tabs++] = t;
     int cols, rows;
-    term_grid(1 - p, &cols, &rows);
+    term_grid_font(1 - p, tab_font(act), &cols, &rows);
     lv_obj_set_parent(term_obj(t.term), termbox[1 - p]);
-    term_set_grid(t.term, cols, rows, term_font(1 - p));
+    term_set_grid(t.term, cols, rows, tab_font(act));
     sshm_resize_tab(t.host, t.tid, cols, rows);
     active_tab[p] = -1;
     /* fall back to the next tab still in the source pane, if any */
@@ -691,6 +738,7 @@ static void move_tab(int dir)
     show_term(0);
     show_term(1);
     update_active_pane();
+    font_lbl_update();
     if (active_tab[p] < 0) {
         /* pane emptied: invalidate so its background overdraws the
          * moved widget's old pixels (no ghost content left behind) */
@@ -715,6 +763,71 @@ static void bright_lbl_update(void)
     char b[8];
     snprintf(b, sizeof(b), "%d%%", display_brightness_pct());
     lv_label_set_text(bright_lbl, b);
+}
+
+static void font_lbl_update(void)
+{
+    if (!font_lbl) {
+        return;
+    }
+    char b[8];
+    int idx = sel_tab;
+    if (idx >= 0 && idx < n_tabs) {
+        snprintf(b, sizeof(b), "%dpx", tabs[idx].font_px);
+    } else {
+        snprintf(b, sizeof(b), "--");
+    }
+    lv_label_set_text(font_lbl, b);
+}
+
+/* Step the SELECTED tab's terminal font one size (clamped at both ends),
+ * re-grid it and push the new PTY size so the remote repaints. */
+static void font_step(int dir)
+{
+    int idx = sel_tab;
+    if (idx < 0 || idx >= n_tabs || !tabs[idx].term) {
+        return;
+    }
+    int cur = 0;
+    for (int i = 0; i < TERM_FONT_COUNT; i++) {
+        if (TERM_FONTS[i].px == tabs[idx].font_px) {
+            cur = i;
+            break;
+        }
+    }
+    cur += dir;
+    if (cur < 0) {
+        cur = 0;
+    }
+    if (cur >= TERM_FONT_COUNT) {
+        cur = TERM_FONT_COUNT - 1;
+    }
+    if (TERM_FONTS[cur].px == tabs[idx].font_px) {
+        return; /* clamped: nothing to do */
+    }
+    tabs[idx].font_px = TERM_FONTS[cur].px;
+    int cols, rows;
+    term_grid_font(tabs[idx].pane, TERM_FONTS[cur].font, &cols, &rows);
+    term_set_grid(tabs[idx].term, cols, rows, TERM_FONTS[cur].font);
+    sshm_resize_tab(tabs[idx].host, tabs[idx].tid, cols, rows);
+    font_lbl_update();
+}
+
+/* Sim only: step the selected tab's font size (same path as the top bar). */
+void ui_sim_step_font(int dir)
+{
+    font_step(dir);
+}
+
+static void font_down_cb(lv_event_t *e)
+{
+    (void)e;
+    font_step(-1);
+}
+static void font_up_cb(lv_event_t *e)
+{
+    (void)e;
+    font_step(+1);
 }
 
 static void bright_down_cb(lv_event_t *e)
@@ -2169,6 +2282,12 @@ static void build_ui(void)
     lv_obj_set_style_bg_opa(wifi_btn, LV_OPA_TRANSP, 0);
     wifi_lbl = lv_obj_get_child(wifi_btn, 0);
     ssid_lbl = mk_label(topbar, "--");
+    /* per-tab terminal font size: smaller / larger + px label (sel_tab) */
+    lv_obj_t *f_dn = mk_icon_btn_big(topbar, MDI_MINUS, C_TERM, C_FG, font_down_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(f_dn, LV_OPA_TRANSP, 0);
+    font_lbl = mk_label(topbar, "--");
+    lv_obj_t *f_up = mk_icon_btn_big(topbar, MDI_PLUS, C_TERM, C_FG, font_up_cb, NULL, 4);
+    lv_obj_set_style_bg_opa(f_up, LV_OPA_TRANSP, 0);
     /* backlight brightness: dim / bright buttons + percent label */
     lv_obj_t *b_dn = mk_icon_btn_big(topbar, MDI_MINUS, C_TERM, C_FG, bright_down_cb, NULL, 4);
     lv_obj_set_style_bg_opa(b_dn, LV_OPA_TRANSP, 0);
@@ -2183,6 +2302,8 @@ static void build_ui(void)
     }
     lv_obj_align(lv_obj_get_child(b_dn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     lv_obj_align(lv_obj_get_child(b_up, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
+    lv_obj_align(lv_obj_get_child(f_dn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
+    lv_obj_align(lv_obj_get_child(f_up, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
     int mv = net_battery_mv();
     char vb[16];
     if (mv >= 0) {
@@ -2435,8 +2556,8 @@ static void ui_task(void *arg)
                     lv_obj_clear_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
                     int cc, rr;
                     for (int i = 0; i < n_tabs; i++) {
-                        term_grid(tabs[i].pane, &cc, &rr);
-                        term_set_grid(tabs[i].term, cc, rr, term_font(tabs[i].pane));
+                        term_grid_font(tabs[i].pane, tab_font(i), &cc, &rr);
+                        term_set_grid(tabs[i].term, cc, rr, tab_font(i));
                         sshm_resize_tab(tabs[i].host, tabs[i].tid, cc, rr);
                     }
                     rebuild_bar(0);
