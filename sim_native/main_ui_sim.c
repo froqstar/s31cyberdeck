@@ -11,8 +11,8 @@
  *                                              then wifi comes up -> page 3
  *
  * Lock screen (boot with a device password stored, prov complete):
- *   --png lock.ppm --prov deck,secret --paired        lock screen, empty field
- *   --png locktype.ppm ... --unlock type              typed password (masked)
+ *   --png lock.ppm --prov deck,secret --paired        lock screen, grey ring + one lit segment
+ *   --png locktype.ppm ... --unlock type              typed password (segment jumped)
  *   --png lockwrong.ppm ... --unlock wrong            wrong+Enter -> field cleared
  *   --png unlocked.ppm ... --unlock correct           correct+Enter -> normal UI
  *

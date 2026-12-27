@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_heap_caps.h"
@@ -1766,11 +1767,22 @@ static void prov_poll(void)
  * Shown on every boot (and on wake from sleep via ui_lock_show()) while a
  * device password is stored in NVS. Fullscreen, covers the whole UI, and
  * consumes all keyboard input until the password is confirmed with Enter.
- * Wrong password: the field is cleared (no message — the screen shows
- * nothing else). Touch is not a concern: the deck has no touch input device.
+ *
+ * Design: no visible text field — a password mask would leak the character
+ * count. Instead a grey ring with ONE lit 23% (83°) accent segment: every
+ * keypress (chars and backspace alike) jumps the segment to a new random
+ * angle, so each keystroke gets feedback without revealing length or
+ * position. The chars live in an invisible one-line textarea (input sink,
+ * password mode) that stays focused; Enter verifies against NVS.
+ * Wrong password: the field clears (segment stays lit).
+ * Touch is not a concern: the deck has no touch input device.
  */
 
-#define LOCK_FIELD_W 320
+#define LOCK_FIELD_W 320   /* invisible textarea: input sink only */
+#define LOCK_SEG_DEG 83    /* lit segment: 23% of 360° */
+#define LOCK_RING_R   150  /* outer radius, px */
+#define LOCK_RING_W   26   /* ring thickness, px */
+#define LOCK_TRACK    lv_color_hex(0x555a61) /* unlit ring, grey */
 
 /* Printable ASCII only — the textarea would otherwise insert control chars
  * (e.g. ESC) into the password buffer. */
@@ -1782,7 +1794,9 @@ static const char LOCK_ACCEPTED[] =
 static bool s_lock_active = false;
 static lv_obj_t *lock_win = NULL;
 static lv_obj_t *lock_in = NULL;
+static lv_obj_t *lock_ring = NULL;
 static lv_group_t *s_lock_grp = NULL;
+static uint32_t lock_seg_start = 0; /* lit segment start angle, deg (0 = 3 o'clock) */
 
 bool ui_lock_active(void)
 {
@@ -1799,6 +1813,10 @@ static void lock_ready_cb(lv_event_t *e)
             lv_obj_del(lock_win);
             lock_win = NULL;
         }
+        if (lock_ring) {
+            lv_obj_del(lock_ring);
+            lock_ring = NULL;
+        }
         if (s_lock_grp) {
             lv_group_del(s_lock_grp);
             s_lock_grp = NULL;
@@ -1811,6 +1829,46 @@ static void lock_ready_cb(lv_event_t *e)
     } else {
         lv_textarea_set_text(lock_in, "");
     }
+}
+
+/* Grey track + one lit segment around the 1px ring anchor (screen coords;
+ * the anchor flex-centers, so it sits at the screen center). */
+static void lock_draw_cb(lv_event_t *e)
+{
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_obj_t *anchor = lv_event_get_target(e);
+    lv_area_t a;
+    lv_obj_get_content_coords(anchor, &a);
+    int32_t cx = (a.x1 + a.x2 + 1) / 2;
+    int32_t cy = (a.y1 + a.y2 + 1) / 2;
+
+    lv_draw_arc_dsc_t dsc;
+    lv_draw_arc_dsc_init(&dsc);
+    dsc.base.obj = anchor;
+    dsc.center.x = cx;
+    dsc.center.y = cy;
+    dsc.radius = LOCK_RING_R;
+    dsc.width = LOCK_RING_W;
+
+    dsc.color = LOCK_TRACK; /* full grey circle */
+    dsc.start_angle = 0;
+    dsc.end_angle = 360;
+    lv_draw_arc(layer, &dsc);
+
+    dsc.color = C_ACCENT; /* the lit 23% segment (renderer wraps past 360°) */
+    dsc.start_angle = lock_seg_start;
+    dsc.end_angle = lock_seg_start + LOCK_SEG_DEG;
+    lv_draw_arc(layer, &dsc);
+}
+
+/* Any keypress (except Enter) jumps the lit segment to a random angle. */
+static void lock_key_cb(lv_event_t *e)
+{
+    if (lv_event_get_key(e) == (uint32_t)LV_KEY_ENTER) {
+        return; /* submit — keep the current segment */
+    }
+    lock_seg_start = rand() % 360;
+    lv_obj_invalidate(lock_ring);
 }
 
 /* Caller holds the display lock. */
@@ -1836,16 +1894,40 @@ static void lock_open(void)
     lv_textarea_set_accepted_chars(lock_in, LOCK_ACCEPTED);
     lv_textarea_set_max_length(lock_in, PROV_PW_MAX);
     lv_obj_set_size(lock_in, LOCK_FIELD_W, 48);
-    lv_obj_set_style_bg_color(lock_in, C_TERM, 0);
-    lv_obj_set_style_bg_opa(lock_in, LV_OPA_COVER, 0);
-    lv_obj_set_style_text_color(lock_in, C_FG, 0);
+    /* Invisible input sink: no bg/border, text + caret painted in bg colour
+     * so mask chars and cursor never show through the ring. */
+    lv_obj_set_style_bg_color(lock_in, C_BG, 0);
+    lv_obj_set_style_bg_opa(lock_in, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_text_color(lock_in, C_BG, 0);
+    lv_obj_set_style_border_width(lock_in, 0, 0);
     lv_obj_set_style_text_font(lock_in, ui_font(), 0);
-    lv_obj_set_style_border_width(lock_in, 2, 0);
-    lv_obj_set_style_border_color(lock_in, C_ACCENT, 0);
+    lv_obj_set_style_bg_opa(lock_in, LV_OPA_TRANSP, LV_PART_CURSOR);
+    lv_obj_set_style_border_width(lock_in, 0, LV_PART_CURSOR);
     flat(lock_in);
     lv_group_add_obj(s_lock_grp, lock_in);
     lv_obj_add_event_cb(lock_in, lock_ready_cb, LV_EVENT_READY, NULL);
+    lv_obj_add_event_cb(lock_in, lock_key_cb, LV_EVENT_KEY, NULL);
 
+    /* Ring: child of the SCREEN, not of lock_win's flex column (a flex child
+     * stacks below the textarea and the pair's combined box no longer centres
+     * on screen). Absolute-positioned at the ring's bounding box — draw tasks
+     * clip to the object's bounds — and created last so it paints over the
+     * lock window. */
+    lock_ring = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(lock_ring, 2 * LOCK_RING_R + 20, 2 * LOCK_RING_R + 20);
+    lv_obj_set_pos(lock_ring, (HOR - (2 * LOCK_RING_R + 20)) / 2,
+                   (VER - (2 * LOCK_RING_R + 20)) / 2);
+    lv_obj_set_style_bg_opa(lock_ring, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(lock_ring, 0, 0);
+    flat(lock_ring);
+    lv_obj_add_event_cb(lock_ring, lock_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+
+    static bool lock_seeded = false;
+    if (!lock_seeded) {
+        lock_seeded = true;
+        srand((unsigned)esp_timer_get_time()); /* newlib rand() is deterministic */
+    }
+    lock_seg_start = rand() % 360;
     lv_indev_set_group(s_indev, s_lock_grp);
     lv_group_focus_obj(lock_in);
     kbd_set_overlay_mode(true); /* keys go to LVGL only; terminal input dead */
