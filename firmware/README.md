@@ -127,6 +127,31 @@ each is reached as `CONFIG_CYBERDECK_SSH_USER` using the deck's own ed25519 key
 trust boundary. Known WiFi networks are stored in NVS and manageable from the
 UI (WiFi picker: connect/forget).
 
+## OTA over the tailnet
+
+Dual-bank flash (`partitions.csv`: `otadata` + two 7.9 MB `ota_0`/`ota_1`
+slots, NVS offsets unchanged) + MicroLink's config HTTPD
+(`CONFIG_ML_ENABLE_CONFIG_HTTPD`, `CONFIG_ML_CONFIG_HTTPD_OTA`,
+`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`). `POST /api/ota` on the deck's VPN
+address streams a new image into the inactive bank (chip + SHA-256 checked),
+sets it bootable and restarts; the image is kept only once MicroLink
+reconnects within 300 s (`ML_OTA_ROLLBACK`), otherwise the bootloader rolls
+back. Push from a tailnet machine:
+
+```sh
+cd firmware && ./tools/ota.sh            # build + push to 100.105.115.66
+```
+
+Password: generated on the deck's first boot with the OTA server, printed to
+the log once ("Config UI password generated") — keep it in
+`~/.config/cyberdeck-httpd-password` or `$ML_HTTP_PASSWORD`. `GET /api/status`
+reports `fw_version` (git describe at build time), `fw_partition` and state.
+**Migration from the old factory layout needs one UART flash** (new partition
+table); after that everything is OTA. Note: a plain `idf.py flash` always
+writes `ota_0` — if otadata points at `ota_1`, erase otadata
+(`esptool erase_region 0x14000 0x2000`) or the deck keeps booting the other
+bank. Details: [docs/ota-feasibility.md](../docs/ota-feasibility.md).
+
 ## Architecture
 
 | Module | Role |

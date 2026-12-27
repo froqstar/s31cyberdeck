@@ -22,6 +22,7 @@ ESP32-S31 (Guition **JC1060F570C**, 7") **thin-client cyberdeck**: display + DIY
 - ✅ First hardware run 2026-12-14: board attached, firmware boots clean, first-boot wizard renders on the 7" panel (two boot bugs fixed on-target: missing event-loop creation + `sys_evt` stack overflow; see [firmware/README.md](firmware/README.md)).
 - ⚠ On-target runtime: WiFi + DHCP + **tailnet + SSH verified 2026-12-15** (deck joined: 100.105.115.66, 11 peers, WG up; SSH to froqstation connected + pubkey auth; microlink#48 workaround `CONFIG_LWIP_PPP_SUPPORT=y`). NVS key round-trip across reboot: **verified 2026-12-16** (`sshkey: loaded device key from NVS` on every boot).
 - ✅ USB HID keyboard support (boot protocol, HS OTG port) — verified on-target 2026-12-15 (Apple 05AC:024F: boot keyboard iface subclass 01/proto 01 opened, second iface proto 02 skipped).
+- 🔧 OTA firmware updates over the tailnet implemented 2026-12-27 (dual-bank flash, MicroLink config HTTPD `POST /api/ota`, auto-rollback; push with `firmware/tools/ota.sh`) — build green, awaiting the one-time UART migration flash. Details: [docs/ota-feasibility.md](docs/ota-feasibility.md).
 
 ## Hardware
 

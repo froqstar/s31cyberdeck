@@ -26,4 +26,30 @@ endif()
 add_compile_options(-Wno-error=stringop-truncation)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(cyberdeck)
+# Firmware version (GET /api/status fw_version, shown by tools/ml_ota.py):
+# numeric tag describe (vX.Y.Z...) at configure time; no tags yet ->
+# 0.0.<commit-count> (monotonic, identifies the build). IDF's project()
+# only accepts the dotted-numeric form (project.cmake __parse_and_store_version_arg).
+execute_process(
+  COMMAND git describe --tags --always
+  WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
+  OUTPUT_VARIABLE CYBERDECK_GIT_DESC
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET)
+if(CYBERDECK_GIT_DESC MATCHES "^v?([0-9]+(\\.[0-9]+)?(\\.[0-9]+)?)$")
+  set(CYBERDECK_VER "${CMAKE_MATCH_1}")
+else()
+  execute_process(
+    COMMAND git rev-list --count HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
+    OUTPUT_VARIABLE CYBERDECK_COMMITS
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(CYBERDECK_COMMITS MATCHES "^[0-9]+$")
+    set(CYBERDECK_VER "0.0.${CYBERDECK_COMMITS}")
+  else()
+    set(CYBERDECK_VER "0.0.0")
+  endif()
+endif()
+project(cyberdeck VERSION ${CYBERDECK_VER})
+message(STATUS "cyberdeck version: ${CYBERDECK_VER} (${CYBERDECK_GIT_DESC})")

@@ -48,3 +48,13 @@ CONFIG_LV_USE_FONT_COMPRESSED=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 # Per-task run-time stats: top-bar CPU load (idle-task share). esp_timer clock.
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+# OTA over the tailnet (docs/ota-feasibility.md): MicroLink's config HTTPD
+# with the firmware-upload endpoint. Bound to the deck's own VPN address
+# (tailnet-only), HTTP Basic auth — empty password => random one generated on
+# first boot, printed to the log once. POST /api/ota streams the .bin into
+# the inactive bank (chip + SHA-256 checked); bootloader rollback +
+# ML_OTA_ROLLBACK (default y, 300 s confirm) drop an image that cannot
+# rejoin the tailnet. Push from froqstation: firmware/tools/ota.sh.
+CONFIG_ML_ENABLE_CONFIG_HTTPD=y
+CONFIG_ML_CONFIG_HTTPD_OTA=y
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

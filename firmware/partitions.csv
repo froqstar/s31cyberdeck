@@ -1,6 +1,12 @@
-# Name,   Type, SubType, Offset,  Size, Flags
-# 16 MB flash (ESP32-S31-WROOM-3-N16R16V). App ~2-3 MB (libssh+LVGL+WiFi);
-# 8 MB factory gives headroom. No storage partition (no local FS use).
+# Name,   Type, SubType, Offset,   Size
+# 16 MB flash (ESP32-S31-WROOM-3-N16R16V). Dual OTA banks for firmware
+# updates over the tailnet (MicroLink config HTTPD, POST /api/ota — see
+# docs/ota-feasibility.md). App partitions must be 0x10000-aligned, otadata
+# 0x2000-aligned. nvs/phy_init keep the offsets of the old factory layout so
+# NVS (identity, WiFi, tailnet keys) survives the migration flash; the table
+# fills the flash exactly with 0x7F0000 (7.9 MB) slots.
 nvs,      data, nvs,     0xc000,  0x6000,
-phy_init, data, phy,     ,        0x1000,
-factory,  app,  factory, ,        8M,
+phy_init, data, phy,     0x12000, 0x1000,
+otadata,  data, ota,     0x14000, 0x2000,
+ota_0,    app,  ota_0,   0x20000, 0x7F0000,
+ota_1,    app,  ota_1,   0x810000, 0x7F0000,
