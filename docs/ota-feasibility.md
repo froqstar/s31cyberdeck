@@ -235,6 +235,19 @@ extra OTA round-trip.
   accept an empty password. Merged `origin/dualbank` into main on
   froqpad; built here; UART migration flash via onboard USB-JTAG
   (/dev/ttyACM0). No serial password capture needed anymore.
+- **2026-12-27** — executed on froqpad (fast-forward merge; main was
+  strictly behind dualbank). Build: `cyberdeck.bin` 2,568,064 B, `nm`:
+  `handler_ota` + `ml_ota_confirm` linked, "auth off" string in bin,
+  partition table `gen_esp32part.py --verify` OK. UART migration flash
+  (ttyACM0, Espressif USB-JTAG, 41 s): boots `ota_0` off the new table,
+  NVS intact (sshkey + microlink keys loaded, wizard skipped),
+  `Config UI: no password set — auth off (tailnet-only)` on serial,
+  tailnet re-joined (100.105.115.66, 11 peers). `GET /api/status` →
+  **200 with no auth**, `fw_partition: ota_0`, `state: CONNECTED`,
+  fw_version 0.0.80. **First OTA push: OK** — 2,568,064 B in 69 s
+  (36 kB/s, DERP relay path — direct path not up between froqpad and
+  froqdeck), `ota_0 → ota_1`, tool verified reconnect. Remaining:
+  bad-image rollback test (Phase 3).
 
 ## 5. Sources
 
