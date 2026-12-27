@@ -34,12 +34,14 @@ only): GET `/api/status` → POST `/api/ota` (image streams into the inactive
 bank, chip + SHA-256 checked) → device restarts → tool waits and verifies
 `fw_partition` flipped + `state: CONNECTED`. Prints kB/s and exit code.
 
-Password (HTTP Basic, user `admin`): **off by default** — the deck runs
-patched MicroLink (empty `ML_CONFIG_HTTPD_PASSWORD` ⇒ no auth; the server
-answers only on the deck's tailnet IP, so tailnet membership is the trust
-boundary). `ota.sh`/`ml_ota.py` send `admin:` with an empty password and
-still work against an unpatched device if you stash a password in
-`~/.config/cyberdeck-httpd-password` or `$ML_HTTP_PASSWORD`.
+Password (HTTP Basic, user `admin`): **auth off by default** since 2026-12-27 —
+the deck runs patched MicroLink (empty `ML_CONFIG_HTTPD_PASSWORD` ⇒ no password
+generated, guard skips the 401); re-apply after a component refetch with
+`tools/patch_managed_components.sh`. Setting `CONFIG_ML_CONFIG_HTTPD_PASSWORD`
+re-enables it (stash in `~/.config/cyberdeck-httpd-password` or `$ML_HTTP_PASSWORD`).
+Host may be the tailnet IP **or the MagicDNS name** (`./tools/ota.sh froqdeck`):
+the config HTTPD rejects a non-IP Host header ("Use the device IP address"),
+ml_ota.py resolves the name and sends the IP literal as Host.
 
 Status check by hand:
 
@@ -47,6 +49,10 @@ Status check by hand:
 curl -u admin:"$PW" http://100.105.115.66/api/status
 # -> fw_version, fw_partition (ota_0/ota_1), state, vpn_ip, free heap
 ```
+
+Pitfall (found 2026-12-27): a Hermes write once mangled `${ML_HTTP_PASSWORD:-""}`
+in ota.sh into `${ML_H…?""}` (bad substitution) and it got committed — if ota.sh
+dies on line 15, check for a UTF-8 ellipsis in the PW line.
 
 ## How it works (firmware side)
 
@@ -63,26 +69,107 @@ curl -u admin:"$PW" http://100.105.115.66/api/status
 - `fw_version` in `/api/status` = `project(VERSION)` — numeric dotted form
   only (IDF project() rejects git-hash strings); no tags yet → `0.0.<N>`.
 
+## Debugging deck tailnet behavior (no SSH)
+
+The deck runs no sshd (tailscale SSH dial gets refused too) — remote
+inspection goes through the config HTTPD only:
+
+```sh
+curl http://100.105.115.66/api/status   # fw_version, partition, state, peer_count, vpn_ip
+curl http://100.105.115.66/api/peers    # microlink peer table: ip, hostname, direct, allowed
+```
+
+Cross-check against froqstation's `tailscale status --json` (per-peer
+Online flags) before blaming the deck — most "missing peer" reports are
+control-plane side, not firmware.
+
+**Two peer layers — a peer can be in one and not the other:**
+
+1. Microlink peer table (`CONFIG_ML_MAX_PEERS=16`): filled from the full
+   netmap snapshot at CONNECTED plus `PeersChangedPatch` updates. This is
+   what `/api/peers` dumps.
+2. Host list (ssshm, `SSHM_MAX_HOSTS=4`, the on-screen SSH host list):
+   rebuilt by `ml_refresh_hosts()` in main/ml.c — online peers only,
+   hostname truncated at the first dot, prefix filter
+   `CONFIG_CYBERDECK_PEER_PREFIX` (empty = no filter).
+
+**Pitfall:** `peer_cb` fires in exactly one place — the end of
+`add_peer()`. `patch_peer()` (PeersChangedPatch handler, ml_wg_mgr.c)
+updates `p->online` with no callback, so a peer that comes online *after*
+the deck's snapshot sits in the peer table (visible via /api/peers,
+direct=true) but never enters the host list. Diagnostic signature: peer
+present in /api/peers + `Online: true` on froqstation, missing from the
+deck UI list → stale-online-flag/callback gap, not ACLs or netmap.
+Workaround: reboot the deck (re-snapshot rebuilds the list). Proper fix:
+fire `peer_cb` at the end of `patch_peer()` when `online_valid` and the
+value changed (ml.c's on_peer ignores the peer struct and re-runs the
+full rebuild, so payload doesn't matter); notify on `remove_peer_idx()`
+too so departed peers free slots.
+
 ## Pitfalls
 
+- **Host list (tailnet peers → SSH dropdown):** `ml_refresh_hosts()` in main/ml.c
+  filters online peers; `SSHM_MAX_HOSTS` (sshmgr.h) caps slots (~70 KB PSRAM each,
+  now 8). Two 2026-12-27 bugs fixed: (1) the cap clamped the *scan window* before
+  the online filter, so online peers past table position 4 never showed (froqcentre
+  at pos 7); (2) `peer_cb` only fired from `add_peer()`'s tail — `patch_peer()`
+  and add_peer's NVS fast path updated `online` without notifying, so liveness
+  transitions never rebuilt the list. Both fixed in microlink (managed_components)
+  + ml.c; the microlink hunks live in `tools/patch_managed_components.sh`
+  (CRLF-tolerant, idempotent) — refetch-safe. `GET /api/peers` exposes ip/
+  hostname/direct/**online**/allowed per peer for remote debugging.
+- Build env: IDF at `~/hermes/esp/esp-idf-v6.1.1` (source its export.sh; the
+  path in ~/.espressif/idf-env.json is stale).
+
 - **Migration/UART flash:** the factory→OTA layout change needs ONE UART
-  flash (`idf.py --preview flash monitor`). After that, a plain
+  flash (`idf.py --preview flash monitor`). **Migration done 2026-12-27.** After that, a plain
   `idf.py flash` always writes `ota_0` — if otadata points at `ota_1` the
   deck keeps booting the old bank; erase otadata
   (`esptool erase_region 0x14000 0x2000`) or push one OTA round-trip.
 - **Root `sdkconfig` wins over defaults** for symbols already present in it
   (it is gitignored, holds credentials). After changing Kconfig defaults,
   back it up, delete it, rebuild.
-- **Auth-off patch:** `ml_config_httpd.c` patched (`http_pw_init` skips
-  generation when `ML_CONFIG_HTTPD_PASSWORD` is empty; `http_guard_ct`
-  skips the 401) — re-applied by `tools/patch_managed_components.sh` after
-  a component refetch. Setting `ML_CONFIG_HTTPD_PASSWORD` re-enables auth.
+- `ML_CONFIG_HTTPD_PASSWORD` empty = auth off (patched MicroLink), not a
+  generated password — unpatched MicroLink would generate one instead.
 - While the running image is `PENDING_VERIFY`, `esp_ota_begin` fails
   `ESP_ERR_OTA_ROLLBACK_INVALID_STATE` until confirmed — only reachable if
   you OTA twice within the 300 s confirm window; let it settle.
 - Bad-image rollback test (Phase 3 in the feasibility doc): overlay that
   breaks tailnet join (e.g. dead `ML_CTRL_HOST`), push, expect restart +
   rollback to the previous partition within ~300 s.
+
+## Cable recovery: otadata select + the CRC trap (2026-12-27 incident)
+
+An OTA can ship an image that locks you out remotely: build with
+**unpatched managed_components** (gitignored, refetch wipes the two
+`tools/patch_managed_components.sh` patches) → libssh `NI_NUMERICHOST` 0x04
+(kills every deck SSH connect before TCP) + config HTTPD auth ON with a
+random NVS-stored password → `/api/*` all 401 → no remote OTA anymore.
+
+Recovery without a UART app flash: pick the *other* bank by writing otadata
+(0x14000, 0x2000) directly — `tools/recovery-otadata-ota1.bin` (committed)
+selects ota_1. Deck on USB-JTAG of any machine:
+
+```sh
+esptool --chip esp32s31 -p /dev/ttyACM0 -b 460800 --before default-reset \
+  --after hard-reset write_flash 0x14000 recovery-otadata-ota1.bin
+```
+
+Boot log check: `Loaded app from partition at offset 0x810000` = ota_1 won;
+`ota data partition invalid and no factory` = entries rejected.
+
+**CRC trap:** otadata entries are `{u32 seq, u8 label[20], u32 state,
+uint32 crc}` at +0 and +0x1000; crc = `esp_rom_crc32_le(UINT32_MAX, &seq, 4)`
+which **inverts seed and result** — it is `binascii.crc32(seq_le, 0xFFFFFFFF)`,
+NOT `zlib.crc32(seq_le)` (plain zlib CRC makes every entry "invalid" and the
+bootloader falls through to ota_0). Cross-check: IDF's `otatool.py` uses the
+right formula. Slot = `(seq-1) % 2`, highest valid seq wins; state 2 = VALID.
+
+Prevention: after any `rm -rf managed_components` / refetch, run
+`sh tools/patch_managed_components.sh` before building (it is idempotent).
+Serial boot log from froqpad: pyserial lives in
+`~/.local/lib/python3.10/site-packages` (PYTHONPATH), port /dev/ttyACM0,
+reset = RTS toggle.
 
 ## Verification gates (before commit)
 
