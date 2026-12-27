@@ -16,6 +16,19 @@ config CYBERDECK_PEER_PREFIX
     string "Only list peers whose tailnet hostname starts with this (empty = all online peers)"
     default ""
 
+config CYBERDECK_WIFI_DNS
+    string "DNS server override (empty = use the DHCP server)"
+    default "1.1.1.1"
+    help
+        Pinned into lwIP's MAIN + FALLBACK DNS slots at boot and re-applied on
+        DHCP events + every 60 s. A lease RENEW ACK rewrites MAIN from the
+        DHCP options without re-posting GOT_IP; the FALLBACK slot is skipped
+        by the lwIP DHCP client and kept across dns_clear_servers, so it
+        survives renewals. Guards against routers advertising a dead
+        resolver (internetz_mobil: DNS proxy down on UDP+TCP/53 → MicroLink
+        never resolved controlplane/STUN → tailnet stuck, "no tailnet
+        peers"). Empty disables the override.
+
 config CYBERDECK_KBD_UART_NUM
     int "Keyboard UART number"
     default 1

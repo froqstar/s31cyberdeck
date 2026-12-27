@@ -69,6 +69,11 @@ static bool s_retry_scan = false;           /* retry scan in flight */
 static esp_timer_handle_t s_retry_timer;
 static esp_timer_handle_t s_scan_wd;
 
+/* DNS override (CONFIG_CYBERDECK_WIFI_DNS) — see dns_init_override(). */
+static esp_netif_dns_info_t s_dns_info;
+static bool s_dns_set;
+static esp_timer_handle_t s_dns_timer;
+
 static bool s_connected = false;
 static bool s_associated = false; /* L2 association (may precede GOT_IP) */
 static EventGroupHandle_t s_wifi_eg;
@@ -267,6 +272,63 @@ static void wifi_connect_first(void)
              esp_err_to_name(err));
 }
 
+/* ---- DNS override (CONFIG_CYBERDECK_WIFI_DNS) ----
+ * Some routers advertise a dead resolver via DHCP (internetz_mobil: proxy
+ * down on UDP+TCP/53) and lwIP has no fallback — every MicroLink resolve
+ * (controlplane/STUN/DERP) times out, the tailnet never reaches CONNECTED
+ * and the host list stays empty. The override pins the configured server
+ * into two lwIP slots:
+ *   FALLBACK (index 2): set once; the DHCP client skips it (ESP_DNS) and
+ *     dns_clear_servers(keep_fallback) preserves it → survives lease renew.
+ *   MAIN (index 0): fast path, but every DHCP ACK rewrites it from the
+ *     options — dhcp_handle_ack parses DNS on RENEW too, and a renew with
+ *     the same IP re-posts no GOT_IP → re-apply on GOT_IP (also re-fires
+ *     after a drop: reset_ip_info zeroes the cache) and a 60 s timer
+ *     (bounds the post-renew stale window). */
+static void dns_apply(void)
+{
+    if (!s_dns_set) {
+        return;
+    }
+    esp_netif_set_dns_info(s_sta_netif, ESP_NETIF_DNS_MAIN, &s_dns_info);
+    esp_netif_set_dns_info(s_sta_netif, ESP_NETIF_DNS_FALLBACK, &s_dns_info);
+}
+
+static void on_dns_timer(void *arg)
+{
+    (void)arg;
+    dns_apply();
+}
+
+static void dns_init_override(void)
+{
+    const char *s = CONFIG_CYBERDECK_WIFI_DNS;
+    unsigned a, b, c, d;
+
+    if (s[0] == '\0') {
+        return; /* empty = keep whatever DHCP advertises */
+    }
+    if (sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
+        a > 255 || b > 255 || c > 255 || d > 255) {
+        ESP_LOGW(TAG, "dns override '%s' unparseable — using DHCP", s);
+        return;
+    }
+    s_dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+    s_dns_info.ip.u_addr.ip4.addr = ESP_IP4TOADDR(a, b, c, d);
+    s_dns_set = true;
+
+    esp_timer_create_args_t ta = {
+        .callback = on_dns_timer,
+        .name = "wifi_dns",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&ta, &s_dns_timer));
+    esp_timer_start_periodic(s_dns_timer, 60 * 1000000LL);
+
+    dns_apply();
+    ESP_LOGI(TAG, "dns override: %u.%u.%u.%u (MAIN+FALLBACK, re-apply 60 s)",
+             a, b, c, d);
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -305,6 +367,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)data;
         if (ev && (!s_sta_netif || ev->esp_netif == s_sta_netif)) {
             snprintf(s_cur_ip, sizeof(s_cur_ip), IPSTR, IP2STR(&ev->ip_info.ip));
+            dns_apply(); /* DHCP wrote its (possibly dead) server into MAIN */
         }
         ESP_LOGI(TAG, "got IP %s", s_cur_ip);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
@@ -409,6 +472,7 @@ esp_err_t net_init(void)
         ESP_LOGE(TAG, "wifi sta netif");
         return ESP_FAIL;
     }
+    dns_init_override();
     s_wifi_eg = xEventGroupCreate();
     s_scan_lock = xSemaphoreCreateMutex();
     wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
