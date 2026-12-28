@@ -118,6 +118,13 @@ too so departed peers free slots.
   + ml.c; the microlink hunks live in `tools/patch_managed_components.sh`
   (CRLF-tolerant, idempotent) — refetch-safe. `GET /api/peers` exposes ip/
   hostname/direct/**online**/allowed per peer for remote debugging.
+- **OTA 400 mid-upload** ("Upload failed or not an app image"): the deck's
+  httpd recv aborts on a tailnet WG stall — observed at random offsets
+  (383 KB after 23 s once; 10 s in another time). Not flash, not urllib:
+  retry until HTTP 200; plain `curl -X POST --data-binary @build/cyberdeck.bin
+  http://<ip>/api/ota` is the fallback for `ota.sh`. `HTTP 000` with a small
+  `up=` means the device was mid-restart from the previous push — wait and
+  retry. Verify after: `/api/status` flips to the other bank + CONNECTED.
 - Build env: IDF at `~/hermes/esp/esp-idf-v6.1.1` (source its export.sh; the
   path in ~/.espressif/idf-env.json is stale).
 
