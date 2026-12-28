@@ -34,7 +34,7 @@ Single view (1024×600)              Split view (2× 512×600)
   - Far right: **brightness** buttons — MDI `minus` U+F0374 (dim) / `plus` U+F0415 (bright), 10 % steps 10–100 % (backlight LEDC duty, `display.c`) — with the current **percent** label between them; left of those the **font size** buttons (same −/+ glyphs, size label `16px` between) stepping the **selected tab's** terminal font through 12/14/16/18/20 px (re-grid `term_set_grid` + `sshm_resize_tab` PTY resize; in-memory per tab, no persistence — tabs are ephemeral; `--` when no tab is selected), then the **battery voltage** as plain text (e.g. `3.9V`, 1S pack), and the **key** icon (MDI `key` U+F0306 → SSH public-key panel, §3.8) at the very right edge. Left of those: **network name** label as `ssid/ip` (WiFi name + LAN IPv4, not the tailnet IP) and the **WiFi percent** `WiFi NN%` (one space after `WiFi`; linear from RSSI: −100 dBm → 0 %, −50 → 100 %; `WiFi --` when disconnected; clickable → opens the WiFi picker, §3.6), right next to the CPU/PSRAM load label `CPU a/b% RAM p%`.
 - **Tab bar**: bottom of each pane, fixed height ~40 px. Tabs left→right, **plus button rightmost**. When the bar is full, the plus button is hidden (no overflow scrolling).
 - **Terminal area**: remainder of the pane (below top bar, above tab bar).
-- **Theme**: dark grey (background `#24262a`, panels `#2e3238`, buttons `#3a4046`, terminal `#000000` (pure black)), white text/icons, neon green `#39ff14` only for: panel borders, dialog action buttons (Create, plug). Active tab: black bg merging with the terminal, no accent underline. **Top bar: plain black (`#000000`) bg**; its glyph buttons use the same black so the bar reads uniform. **Split mode: no divider** — the two terminals touch (flex gap 0). Tab bar keeps the grey bg.
+- **Theme**: dark grey (background `#24262a`, panels `#2e3238`, buttons `#3a4046`, terminal `#000000` (pure black)), white text/icons, neon green `#39ff14` only for: panel borders, dialog action buttons (Create, plug), and the **active view outline** (§3.4). Active tab: black bg merging with the terminal, no accent underline. **Top bar: plain black (`#000000`) bg**; its glyph buttons use the same black so the bar reads uniform. **Split mode: no divider** — the two terminals touch (flex gap 0). Tab bar keeps the grey bg.
 - **Flat design**: no shadows anywhere, all corners square (radius 0). Icon buttons have **no background at all** (top bar glyphs + tab-bar plus, glyphs centered in the bar); all other buttons, tabs, panels and rows are flat square fills.
 - **Font**: **Spleen** pixel monospace (BSD-style license, fcambus). UI + single-view terminal: 8×16 grid → 128×31 cells. Split-view terminal: 6×12 grid → 85×44 cells, because btop needs ≥80×24 in a 512 px pane (btop `Term::get_min_size`; community-stated minimum 80×24, preferable 100×30). 8×16 in split would give only 64 cols → too small. PTY size per channel follows the pane grid (`ssh_channel_change_pty_size()`). Terminal font size is **per tab** (top-bar −/+, 12/14/16/18/20 px): new tabs default to 16 single / 12 split; 14/18/20 are the 8×16 outlines rasterized at 0.875/1.125/1.25 scale (7×14/9×18/10×20 cells).
 - **Icons**: **Material Design Icons** (MDI, Apache 2.0, Pictogrammers) shipped as an **embedded bitmap font** (`mdi.c`, pre-generated with `lv_font_conv` from the MDI TTF — **no runtime TTF parsing**; `tiny_ttf` is only the legacy `sim/`), 20 px; the top-bar icons use a 30 px variant (`mdi_big.c`, `font_mdi_big`, same glyphs) and are vertically centered in the bar: split toggle = `view-split-vertical` U+F0BCC, tab-move = `arrow-left` U+F004D / `arrow-right` U+F0054, plus = `plus` U+F0415, wifi-forget = `minus` U+F0374, ssh key = `key` U+F0306, brightness = `minus`/`plus` U+F0374/U+F0415 (dim/bright, same glyphs as wifi-forget/plus, §2 top bar). MDI codepoints sit in plane 15 (U+F0000+) → label text must use **4-byte UTF-8**.
@@ -66,7 +66,26 @@ Single view (1024×600)              Split view (2× 512×600)
 ### 3.4 Split toggle
 - Icon toggles single ↔ split.
 - Tab rule: entering split → all existing tabs stay in the **left** pane, right pane starts empty (+ only); toggle-off → all open tabs merge back into one single tab bar. Nothing is closed by toggling.
-- **Active pane highlight**: in split mode the active pane gets a 3 px neon-green line at the top edge of its tab bar (= bottom of its terminal), so the green active tab visually connects to the bar. Implemented as a dedicated 3 px child object between terminal and tab bar (a border on the bar tapers at the ends and leaves gaps); on the inactive pane the line takes the terminal colour so it stays invisible while keeping the layout identical. Active pane = pane of the last opened/selected/moved tab; updated on split toggle, tab click, plus click and cross-pane tab move.
+- **Active view outline**: one continuous 2 px neon-green line around the
+  active pane's terminal **and its selected tab**: a rounded rectangle (corner
+  r 10, concave notch corners r 6) that dips down at the selected tab and
+  wraps it — the tab's black bg merges with the terminal, so view and tab read
+  as one shape. Implementation: a single `lv_draw_line` polyline (corners are
+  90° arcs sampled through fixed-point sin/cos tables) drawn in the pane's
+  `LV_EVENT_DRAW_POST` (after the terminal + tab-bar children); the selected
+  tab's button is tracked in `rebuild_bar` (`sel_tab_btn`), panes are
+  invalidated from `update_active_pane()`. Follows the selection across panes
+  in split mode (only the selected tab's pane is outlined) and updates on tab
+  click, ◀▶ arrows, Ctrl+Tab and split toggle. Replaces the old 3 px active-
+  pane line (the `pane_line` strips stay, hidden). The line carries a
+  **diagonal gradient** (neon purple `#c014ff` top-left → red-leaning orange `#ff8a1a`
+  bottom-right) derived from global coords `(x+y)/(W+H)`; the line dsc takes
+  one color per call, so the path is chunked into ~24 px pieces
+  (`OUTLINE_CHUNK`, long straight segments split at chunk boundaries) and each
+  chunk colored at its midpoint — chunks share boundary points, joins sealed.
+  The termbox carries 5 px
+  internal padding (`TERM_PAD`) so terminal content stays clear of the stroke;
+  `term_grid_font` measures the termbox **content** box accordingly.
 
 ### 3.5 Keyboard
 - Physical UART keyboard → LVGL `lv_group` focus routing for interactive elements (dropdown rows, tabs, buttons, the tmux-name prompt, the WiFi password field). UART wire format = 8-byte USB HID boot report (README → Keyboard); deck decodes reports to key events. No credential input — hosts are discovered from the tailnet peer table at runtime and the deck signs in with its own on-device SSH key (§3.8); the only text prompts are the new-tmux-session name and the WiFi password.
@@ -104,6 +123,7 @@ Single view (1024×600)              Split view (2× 512×600)
 | Battery voltage | `lv_label` | Plain voltage text at the right edge, no icon (e.g. `3.9V`; 1S pack, 3.0–4.2 V). |
 | Terminal | `lv_canvas` + custom VT100 parser | LVGL has **no** terminal widget. Canvas in PSRAM; port Lee-Stone/esp32s3-lvgl-terminal or write a subset parser (SGR colors, cursor, ?1049 alt-screen, resize). Scrollback: **future feature, currently disabled** — `term_scroll` is a no-op; the Shift+↑/↓/PgUp/PgDn key wiring stays. |
 | Tab bar | `lv_obj` + `LV_FLEX_FLOW_ROW` | One `lv_button` per tab; label `host:session`, truncated when space is tight; active tab = `LV_STATE_CHECKED` styled differently. When full → plus button hidden (§2). |
+| Active view outline | custom draw on the pane (`LV_EVENT_DRAW_POST`) | One `lv_draw_line` polyline: rounded rect around the terminal dipping around the selected tab (§3.4). Screen-space coords, clip = pane bounds. |
 | Tab click (switch/close) | `lv_button` `LV_EVENT_CLICKED` | Active → close tab (+ refcount logic); inactive → activate. |
 | Plus button | `lv_button` + icon | MDI `plus` glyph (§2), white, transparent background, vertically centered in the bar. Rightmost; hidden when bar is full. |
 | Split toggle | `lv_button` in top bar (left) | MDI `view-split-vertical` glyph (§2) — vertical divider reads as left/right panes. |
@@ -140,7 +160,7 @@ Use **`sim_native/`** — it builds the *real* firmware UI, not a mock:
 `sim_native` build / screenshots:
 - Prereq: libssh static lib at `sim_native/libssh-build/src/libssh.a` — build the david-cermak mirror once (header of `sim_native/CMakeLists.txt`).
 - Build: `cmake -B build && cmake --build build -j` in `sim_native/`.
-- Screenshot: `./build/cyberdeck_sim_ui --png out.ppm [state flags]` → PPM, then `magick out.ppm out.png`. State flags (see `main_ui_sim.c` header): `--prov name,pw`, `--wifi`, `--joined`, `--paired`, `--unlock type|wrong|correct`, `--type`, `--sshkey`, `--hosts n1,n2,…`, `--dd`, `-S <seconds>`. The terminal sim (`cyberdeck_sim`) does a **real** SSH run against local sshd (test key + tmux): `--selftest` sends `echo SIM_MARKER_<n>` and scans the terminal output.
+- Screenshot: `./build/cyberdeck_sim_ui --png out.ppm [state flags]` → PPM, then `magick out.ppm out.png`. State flags (see `main_ui_sim.c` header): `--prov name,pw`, `--wifi`, `--joined`, `--paired`, `--unlock type|wrong|correct`, `--type`, `--sshkey`, `--hosts n1,n2,…`, `--dd`, `--tabs a,b,c` (single-view tabs, content fed), `-S <seconds>`. The terminal sim (`cyberdeck_sim`) does a **real** SSH run against local sshd (test key + tmux): `--selftest` sends `echo SIM_MARKER_<n>` and scans the terminal output.
 
 Pitfalls found while building it (apply to the firmware too):
 - LVGL's `lv_conf_template.h` content is wrapped in `#if 0` — flip to `1`.

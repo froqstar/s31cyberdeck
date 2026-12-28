@@ -49,6 +49,9 @@ extern const lv_font_t font_mdi_big;
 #define TABBAR_H 40
 #define TAB_CAP 6 /* per pane; plus button hidden when reached */
 #define MAX_TABS (2 * TAB_CAP)
+/* internal padding of the terminal area: the active-view outline (§3.4)
+ * strokes the termbox edge, so terminal content must not reach it */
+#define TERM_PAD 5
 #define SSHKEY_LINE_MAX 256 /* ed25519 authorized_keys line (~90 chars) */
 
 /* ---- theme: dark grey, white font, neon-green highlights ---- */
@@ -118,6 +121,7 @@ static void route_update(void)
 
 static lv_obj_t *root, *topbar, *content;
 static lv_obj_t *pane[2], *termbox[2], *bar[2], *pane_line[2];
+static lv_obj_t *sel_tab_btn = NULL; /* the selected tab's button (outline) */
 static lv_group_t *grp;
 static lv_obj_t *ssid_lbl = NULL, *wifi_lbl = NULL, *volt_lbl = NULL;
 static lv_obj_t *cpu_lbl = NULL;
@@ -241,15 +245,17 @@ static void term_grid_font(int pane, const lv_font_t *f, int *cols, int *rows)
      * (HOR/2, VER - bars) drifts from the real flex layout — content came out
      * 557 not 568 (rows hid behind the tab bar) and 507 not 512 (the last
      * column clipped: hermes' box right border cut off). Force layout first
-     * so mid-toggle relayout is measured, not guessed. */
+     * so mid-toggle relayout is measured, not guessed. Content box: the
+     * termbox has TERM_PAD internal padding (the active-view outline
+     * strokes its edge) and the term widget fills the content area. */
     lv_font_glyph_dsc_t d;
     lv_font_get_glyph_dsc(f, &d, 'M', 'M');
     int cw = d.adv_w > 0 ? d.adv_w : 8;
     int lh = lv_font_get_line_height(f);
     lv_obj_update_layout(termbox[pane]);
-    int w = lv_obj_get_width(termbox[pane]);
+    int w = lv_obj_get_content_width(termbox[pane]);
     *cols = w > 0 ? w / cw : (split_mode ? HOR / 2 : HOR) / cw;
-    int h = lv_obj_get_height(termbox[pane]);
+    int h = lv_obj_get_content_height(termbox[pane]);
     *rows = h > 0 ? h / lh : (VER - TOPBAR_H - TB_GAP - TABBAR_H - 3) / lh;
 }
 
@@ -392,6 +398,235 @@ static void dd_back_cb(lv_event_t *e);
 static void font_lbl_update(void);
 static void open_kill_confirm(kill_ctx_t ctx, int host, const char *sess, int tab);
 
+/* ---- active view outline ----
+ * One continuous accent line around the ACTIVE pane's terminal and its
+ * selected tab: a rounded rectangle that dips down at the tab and wraps it
+ * (the tab's black bg merges with the terminal, so the outline reads as one
+ * shape connecting view and tab). Drawn in the pane's LV_EVENT_DRAW_POST —
+ * after the terminal and tab-bar children — as one lv_draw_line polyline.
+ * Corners are 90° arcs sampled through fixed-point sin/cos tables. */
+#define OUTLINE_W  2 /* stroke width px */
+#define OUTLINE_R  10 /* corner radius, convex corners */
+#define OUTLINE_RC 6 /* corner radius, concave (tab notch) */
+#define ARC_N     6  /* samples per 90° corner arc */
+/* Diagonal gradient: bright top-left → dark bottom-right, derived from the
+ * GLOBAL coords (x+y over the screen diagonal). The line dsc carries one
+ * color per call, so the path is chunked; OUTLINE_CHUNK is the banding
+ * period (px of path per color chunk). */
+#define OUTLINE_CHUNK 24
+#define OUTLINE_GB 0xc014ff /* neon purple end (top left) */
+#define OUTLINE_GD 0xff8a1a /* red-leaning orange end (bottom right) */
+
+/* sin/cos of 0,5,...,355° ×1000 */
+static const int16_t s_sin72[72] = {
+        0,    87,   174,   259,   342,   423,   500,   574,   643,   707,
+   766,   819,   866,   906,   940,   966,   985,   996,  1000,   996,
+   985,   966,   940,   906,   866,   819,   766,   707,   643,   574,
+   500,   423,   342,   259,   174,    87,     0,   -87,  -174,  -259,
+  -342,  -423,  -500,  -574,  -643,  -707,  -766,  -819,  -866,  -906,
+  -940,  -966,  -985,  -996, -1000,  -996,  -985,  -966,  -940,  -906,
+  -866,  -819,  -766,  -707,  -643,  -574,  -500,  -423,  -342,  -259,
+  -174,   -87,
+};
+static const int16_t s_cos72[72] = {
+  1000,   996,   985,   966,   940,   906,   866,   819,   766,   707,
+   643,   574,   500,   423,   342,   259,   174,    87,     0,   -87,
+  -174,  -259,  -342,  -423,  -500,  -574,  -643,  -707,  -766,  -819,
+  -866,  -906,  -940,  -966,  -985,  -996, -1000,  -996,  -985,  -966,
+  -940,  -906,  -866,  -819,  -766,  -707,  -643,  -574,  -500,  -423,
+  -342,  -259,  -174,   -87,     0,    87,   174,   259,   342,   423,
+   500,   574,   643,   707,   766,   819,   866,   906,   940,   966,
+   985,   996,
+};
+
+static int sgn_i(int v)
+{
+    return (v > 0) - (v < 0);
+}
+
+/* quadrant angle (0/90/180/270°) of an axis-aligned direction */
+static int dir_angle(int dx, int dy)
+{
+    if (dx > 0) {
+        return 0;
+    }
+    if (dy > 0) {
+        return 90;
+    }
+    if (dx < 0) {
+        return 180;
+    }
+    return 270;
+}
+
+/* Append one rounded 90° corner to pts: the arc from (P - d1*r) to
+ * (P + d2*r) around the fitted centre. A/P/B are consecutive polyline
+ * vertices (P is the corner). */
+static void outline_corner(lv_point_precise_t *pts, int *n,
+                           lv_point_precise_t A, lv_point_precise_t P,
+                           lv_point_precise_t B, int r)
+{
+    int d1x = sgn_i(P.x - A.x), d1y = sgn_i(P.y - A.y);
+    int d2x = sgn_i(B.x - P.x), d2y = sgn_i(B.y - P.y);
+    int cross = d1x * d2y - d1y * d2x;
+    if (cross == 0) {
+        /* Collinear neighbours — a tab flush against a terminal edge merged
+         * the notch into this corner: straight pass-through, no arc (the
+         * 90° arc formula with cross=0 would swing the line sideways). */
+        pts[*n] = P;
+        (*n)++;
+        return;
+    }
+    int sgn = cross > 0 ? 1 : -1;
+    lv_point_precise_t s = {P.x - d1x * r, P.y - d1y * r}; /* arc start */
+    lv_point_precise_t c = {s.x + sgn * -d1y * r,
+                            s.y + sgn * d1x * r}; /* centre */
+    int a0 = dir_angle(s.x - c.x, s.y - c.y);
+    int delta = cross > 0 ? 90 : -90;
+    for (int i = 0; i <= ARC_N; i++) {
+        int t = ((a0 + delta * i / ARC_N) % 360 + 360) % 360;
+        int k = t / 5;
+        pts[*n].x = c.x + (int32_t)r * s_cos72[k] / 1000;
+        pts[*n].y = c.y + (int32_t)r * s_sin72[k] / 1000;
+        (*n)++;
+    }
+}
+
+static lv_color_t outline_color_at(int32_t x, int32_t y)
+{
+    int32_t span = HOR + VER;
+    int32_t t = x + y;
+    if (t < 0) {
+        t = 0;
+    }
+    if (t > span) {
+        t = span;
+    }
+    t = (t * 256) / span; /* 0..256 */
+    int br = (OUTLINE_GB >> 16) & 0xFF, bg = (OUTLINE_GB >> 8) & 0xFF,
+        bb = OUTLINE_GB & 0xFF;
+    int dr = (OUTLINE_GD >> 16) & 0xFF, dg = (OUTLINE_GD >> 8) & 0xFF,
+        db = OUTLINE_GD & 0xFF;
+    lv_color_t o;
+    o.red = (uint8_t)(br + (dr - br) * t / 256);
+    o.green = (uint8_t)(bg + (dg - bg) * t / 256);
+    o.blue = (uint8_t)(bb + (db - bb) * t / 256);
+    return o;
+}
+
+/* One gradient chunk: color sampled at the chunk midpoint. */
+static void outline_chunk_draw(lv_layer_t *layer, lv_obj_t *obj,
+                               lv_point_precise_t *pts, int cnt)
+{
+    lv_draw_line_dsc_t dsc;
+    lv_draw_line_dsc_init(&dsc);
+    dsc.base.obj = obj;
+    dsc.points = pts;
+    dsc.point_cnt = cnt;
+    dsc.width = OUTLINE_W;
+    dsc.color = outline_color_at((pts[0].x + pts[cnt - 1].x) / 2,
+                                 (pts[0].y + pts[cnt - 1].y) / 2);
+    lv_draw_line(layer, &dsc);
+}
+
+static void pane_outline_cb(lv_event_t *e)
+{
+    int p = (int)(intptr_t)lv_event_get_user_data(e);
+    if (sel_tab < 0 || sel_tab >= n_tabs || tabs[sel_tab].pane != p ||
+        !sel_tab_btn) {
+        return;
+    }
+    lv_area_t ta, ba;
+    lv_obj_get_coords(termbox[p], &ta);
+    lv_obj_get_coords(sel_tab_btn, &ba);
+    int half = OUTLINE_W / 2;
+    int tx0 = ta.x1 + half, ty0 = ta.y1 + half;
+    int tx1 = ta.x2 - half, ty1 = ta.y2 - half;
+    int bx0 = ba.x1 + half, bx1 = ba.x2 - half, by1 = ba.y2 - half;
+    if (bx1 <= bx0 || by1 <= ty1) {
+        return;
+    }
+    /* clockwise corners: terminal TL, TR, BR, notch right, tab BR, tab BL,
+     * notch left, terminal BL */
+    lv_point_precise_t cp[8] = {
+        {tx0, ty0}, {tx1, ty0}, {tx1, ty1}, {bx1, ty1},
+        {bx1, by1}, {bx0, by1}, {bx0, ty1}, {tx0, ty1},
+    };
+    int radii[8] = {OUTLINE_R, OUTLINE_R, OUTLINE_R, OUTLINE_RC,
+                    OUTLINE_R, OUTLINE_R, OUTLINE_RC, OUTLINE_R};
+    /* drop coincident corners (tab flush against a terminal edge) */
+    int keep[8], kc = 0;
+    for (int i = 0; i < 8; i++) {
+        int j = (i + 1) % 8;
+        if (cp[i].x == cp[j].x && cp[i].y == cp[j].y) {
+            continue;
+        }
+        keep[kc++] = i;
+    }
+    lv_point_precise_t pts[8 * (ARC_N + 1) + 1];
+    int n = 0;
+    for (int i = 0; i < kc; i++) {
+        int ai = keep[(i + kc - 1) % kc], bi = keep[(i + 1) % kc];
+        lv_point_precise_t A = cp[ai], P = cp[i], B = cp[bi];
+        int r = radii[i];
+        int la = abs(P.x - A.x) + abs(P.y - A.y);
+        int lb = abs(B.x - P.x) + abs(B.y - P.y);
+        if (r > la / 2) {
+            r = la / 2;
+        }
+        if (r > lb / 2) {
+            r = lb / 2;
+        }
+        if (r < 1) { /* degenerate: plain corner point */
+            pts[n++] = P;
+            continue;
+        }
+        outline_corner(pts, &n, A, P, B, r);
+    }
+    if (n == 0) {
+        return; /* degenerate path: nothing emitted */
+    }
+    pts[n++] = pts[0]; /* close the loop */
+
+    /* Chunk the path into ~OUTLINE_CHUNK px pieces (the line dsc carries one
+     * color per call); long straight segments are single edges in the point
+     * list, so split them at chunk boundaries. Chunks share their boundary
+     * point so the joins stay sealed. */
+    lv_point_precise_t tmp[96];
+    int tn = 0;
+    int32_t cum = 0;
+    lv_point_precise_t prev = pts[0];
+    tmp[tn++] = prev;
+    lv_layer_t *layer = lv_event_get_layer(e);
+    for (int i = 1; i < n; i++) {
+        lv_point_precise_t cur = pts[i];
+        int32_t dx = cur.x - prev.x, dy = cur.y - prev.y;
+        int32_t L = abs(dx) + abs(dy);
+        while (L > 0 && cum + L >= OUTLINE_CHUNK) {
+            int32_t need = OUTLINE_CHUNK - cum;
+            lv_point_precise_t s = {
+                prev.x + (int32_t)((int64_t)dx * need / L),
+                prev.y + (int32_t)((int64_t)dy * need / L),
+            };
+            tmp[tn++] = s;
+            outline_chunk_draw(layer, pane[p], tmp, tn);
+            tn = 0;
+            tmp[tn++] = s;
+            cum = 0;
+            prev = s;
+            dx = cur.x - prev.x;
+            dy = cur.y - prev.y;
+            L = abs(dx) + abs(dy);
+        }
+        tmp[tn++] = cur;
+        cum += L;
+        prev = cur;
+    }
+    if (tn > 1) {
+        outline_chunk_draw(layer, pane[p], tmp, tn);
+    }
+}
+
 /* ---- tab bar ---- */
 
 static void plus_click_cb(lv_event_t *e)
@@ -487,6 +722,9 @@ static void switch_view(void)
 static void rebuild_bar(int p)
 {
     lv_obj_clean(bar[p]);
+    if (sel_tab >= 0 && tabs[sel_tab].pane == p) {
+        sel_tab_btn = NULL; /* re-set below if the selected tab survives */
+    }
     int count = 0;
     for (int i = 0; i < n_tabs; i++) {
         if (tabs[i].pane != p) {
@@ -503,6 +741,9 @@ static void rebuild_bar(int p)
         lv_obj_t *b = mk_btn(bar[p], t, act ? C_TERM : C_BTN, C_FG,
                              tab_click_cb, (void *)(intptr_t)i);
         lv_obj_set_height(b, TABBAR_H);
+        if (act) {
+            sel_tab_btn = b;
+        }
         count++;
     }
     if (count < TAB_CAP) { /* plus hidden when bar is full */
@@ -661,6 +902,7 @@ static void update_active_pane(void)
      * lines at strip background so nothing draws under the terminal */
     for (int q = 0; q < 2; q++) {
         lv_obj_set_style_bg_color(pane_line[q], C_BG, 0);
+        lv_obj_invalidate(pane[q]); /* outline follows the selected tab */
     }
 }
 
@@ -2588,7 +2830,7 @@ static void build_ui(void)
         lv_obj_set_width(termbox[i], LV_PCT(100));
         lv_obj_set_style_bg_color(termbox[i], C_TERM, 0);
         lv_obj_set_style_border_width(termbox[i], 0, 0);
-        lv_obj_set_style_pad_all(termbox[i], 0, 0);
+        lv_obj_set_style_pad_all(termbox[i], TERM_PAD, 0);
         lv_obj_set_style_radius(termbox[i], 0, 0); /* theme card radius rounds
                                                     * the terminal's corners */
 
@@ -2613,6 +2855,10 @@ static void build_ui(void)
         lv_obj_set_style_pad_all(bar[i], 0, 0);
         lv_obj_set_style_bg_color(bar[i], C_BG, 0);
         lv_obj_set_style_border_width(bar[i], 0, 0);
+
+        /* active-view outline: drawn after the pane's children */
+        lv_obj_add_event_cb(pane[i], pane_outline_cb, LV_EVENT_DRAW_POST,
+                            (void *)(intptr_t)i);
     }
     lv_obj_add_flag(pane[1], LV_OBJ_FLAG_HIDDEN);
     rebuild_bar(0);
