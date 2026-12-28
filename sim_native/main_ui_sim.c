@@ -40,6 +40,10 @@
  * wake-from-sleep — the ring must start EMPTY (no segment left over from the
  * unlock session):
  *   --png relock.ppm --prov deck,secret --paired --unlock correct --relock
+ *
+ * Single-view tabs (no split; content fed per tab): the active-view outline
+ * must wrap the terminal + the selected tab in one continuous line:
+ *   --png single.ppm --tabs alpha,beta,gamma
  */
 #include <getopt.h>
 #include <stdbool.h>
@@ -165,6 +169,7 @@ int main(int argc, char **argv)
     const char *feed0 = NULL, *feed1 = NULL;
     const char *grid0 = NULL; /* "128x36": force tab 0's grid before feeding */
     const char *grid1 = NULL; /* same for tab 1 */
+    const char *tabs_arg = NULL; /* "a,b,c": single-view tabs in pane 0 */
     const char *steps_file = NULL; /* hex-per-line cursor/redraw repro */
     const char *steps_out = "/tmp/opencode/kbdstep";
     int fontstep = 0; /* step the selected tab's font N times, PPM each step */
@@ -194,6 +199,7 @@ int main(int argc, char **argv)
         {"feed1",   required_argument, 0, 'g'},
         {"grid0",   required_argument, 0, 'G'},
         {"grid1",   required_argument, 0, 'H'},
+        {"tabs",    required_argument, 0, 'T'},
         {"dump0",   no_argument,       0, 'X'},
         {"steps",   required_argument, 0, 'i'},
         {"steps-out", required_argument, 0, 'I'},
@@ -203,7 +209,7 @@ int main(int argc, char **argv)
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:X:i:I:F:QR", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:T:X:i:I:F:QR", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -224,6 +230,7 @@ int main(int argc, char **argv)
         case 'g': feed1 = optarg; break;
         case 'G': grid0 = optarg; break;
         case 'H': grid1 = optarg; break;
+        case 'T': tabs_arg = optarg; break;
         case 'X': dump0 = true; break;
         case 'i': steps_file = optarg; break;
         case 'I': steps_out = optarg; break;
@@ -291,10 +298,12 @@ int main(int argc, char **argv)
             }
             sshm_set_hosts(hs, hn);
         }
-        /* Overlay renders (--dd/--ddsess/--sshkey) sit on the normal UI:
-         * get past the lock screen (stored password) first, like the steps
-         * path does. */
-        if ((show_dd || ddsess_arg || sshkey || closefallback) &&
+        /* Overlay renders (--dd/--ddsess/--sshkey) and tab renders sit on
+         * the normal UI: get past the lock screen (stored password) first,
+         * like the steps path does. */
+        if (((show_dd || ddsess_arg || sshkey || closefallback || tabs_arg ||
+              split_arg) ||
+             (prov_arg && !strchr(prov_arg, ','))) &&
             ui_lock_active()) {
             for (const char *p = prov_password(); *p; p++) {
                 send_key((uint32_t)(unsigned char)*p);
@@ -387,6 +396,7 @@ int main(int argc, char **argv)
     bool fontstep_sent = false;
     bool closefb_sent = false;
     bool relock_sent = false;
+    bool tabs_sent = false;
     for (;;) {
         double el = (double)(esp_timer_get_time() - t0) / 1e6;
         if (type_arg && !type_sent && el > 0.4) {
@@ -547,6 +557,33 @@ int main(int argc, char **argv)
                 }
                 ui_sim_close_tab(2); /* the shown pane-0 tab */
                 for (int i = 0; i < 8; i++) {
+                    usleep(6000);
+                    lv_timer_handler();
+                }
+                lvgl_display_unlock();
+            }
+        }
+        if (tabs_arg && !tabs_sent && el > 1.2) {
+            /* Single-view tabs (no split): each via the real add path in
+             * pane 0, content fed directly; the last tab stays selected. */
+            tabs_sent = true;
+            if (lvgl_display_lock(100)) {
+                char buf[256];
+                snprintf(buf, sizeof buf, "%s", tabs_arg);
+                int i = 0;
+                for (char *tok = strtok(buf, ","); tok;
+                     tok = strtok(NULL, ",")) {
+                    ui_sim_add_tab(0, tok);
+                    term_t *t = ui_sim_tab_term(i);
+                    if (t) {
+                        char content[64];
+                        int m = snprintf(content, sizeof content,
+                                         "CONTENT-OF-%s\r\n", tok);
+                        term_feed(t, (const uint8_t *)content, m);
+                    }
+                    i++;
+                }
+                for (int k = 0; k < 8; k++) {
                     usleep(6000);
                     lv_timer_handler();
                 }
