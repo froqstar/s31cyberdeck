@@ -2614,19 +2614,7 @@ static void refresh_topbar(void)
 {
     if (ssid_lbl) {
         const char *ssid = net_current_ssid();
-        char buf[56]; /* ssid(32) + '/' + ip(15) + NUL */
-        if (ssid && *ssid) {
-            char ip[16];
-            net_current_ip(ip, sizeof(ip));
-            if (ip[0]) {
-                snprintf(buf, sizeof(buf), "%s/%s", ssid, ip);
-            } else {
-                snprintf(buf, sizeof(buf), "%s", ssid);
-            }
-        } else {
-            snprintf(buf, sizeof(buf), "--");
-        }
-        lv_label_set_text(ssid_lbl, buf);
+        lv_label_set_text(ssid_lbl, (ssid && *ssid) ? ssid : "--");
     }
     if (wifi_lbl) {
         char txt[12];
@@ -2787,6 +2775,11 @@ static void build_ui(void)
     lv_obj_set_flex_flow(topbar, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(topbar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
+    /* the bar is packed edge to edge: when the children ever exceed the
+     * width LVGL would make it scrollable and paint a tiny scrollbar at
+     * the right edge — kill scrolling on it outright */
+    lv_obj_set_scroll_dir(topbar, LV_DIR_NONE);
+    lv_obj_set_scrollbar_mode(topbar, LV_SCROLLBAR_MODE_OFF);
 
     lv_obj_t *tb_btns[3];
     tb_btns[0] = mk_icon_btn_big(topbar, MDI_VIEW_SPLIT_V, C_TERM, C_FG, split_toggle_cb, NULL, 4);
