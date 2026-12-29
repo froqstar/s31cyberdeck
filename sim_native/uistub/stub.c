@@ -63,7 +63,8 @@ void display_step_brightness(int dir) { display_set_brightness_pct(g_bl_pct + di
 /* ---- kbd.h ---- */
 void kbd_start(void) {}
 void kbd_set_overlay_mode(bool overlay) { (void)overlay; }
-void kbd_set_term_cb(kbd_term_cb_t cb) { (void)cb; }
+static kbd_term_cb_t g_term_cb;
+void kbd_set_term_cb(kbd_term_cb_t cb) { g_term_cb = cb; }
 void kbd_set_scroll_cb(kbd_scroll_cb_t cb) { (void)cb; }
 void kbd_set_shortcut_cb(kbd_shortcut_cb_t cb) { (void)cb; }
 QueueHandle_t kbd_key_queue(void)
@@ -74,6 +75,8 @@ QueueHandle_t kbd_key_queue(void)
     }
     return q;
 }
+
+kbd_term_cb_t uistub_get_term_cb(void) { return g_term_cb; }
 
 /* ---- net.h ---- */
 static bool g_wifi_up = false;

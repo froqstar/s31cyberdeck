@@ -102,20 +102,25 @@ static SemaphoreHandle_t s_route_mutex;
 static struct {
     int host;
     int tid;
-} s_route = {-1, -1};
+    bool hist; /* scrollback overlay open on the routed tab: the next typed
+                * key closes it first (kbd_term_cb resume rule) */
+} s_route = {-1, -1, false};
 
 static void route_update(void)
 {
     int p = cur_pane;
     int idx = active_tab[p];
     int host = -1, tid = -1;
+    bool hist = false;
     if (idx >= 0 && idx < n_tabs) {
         host = tabs[idx].host;
         tid = tabs[idx].tid;
+        hist = term_hist_active(tabs[idx].term);
     }
     xSemaphoreTake(s_route_mutex, portMAX_DELAY);
     s_route.host = host;
     s_route.tid = tid;
+    s_route.hist = hist;
     xSemaphoreGive(s_route_mutex);
 }
 
@@ -393,6 +398,7 @@ static int find_tab_by_tid(int host, int tid);
 static void set_overlay(bool on);
 static void close_selected(void);
 static void cycle_tab(int dir);
+static void kbd_scroll_cb(int dir, int page);
 static void switch_view(void);
 static void dd_back_cb(lv_event_t *e);
 static void font_lbl_update(void);
@@ -774,6 +780,13 @@ static void show_term(int p)
 static void activate_tab(int idx)
 {
     int p = tabs[idx].pane;
+    /* Tab switch closes any open scrollback overlay (live view on return) —
+     * keeps the overlay state per-view, not preserved across switches. */
+    for (int i = 0; i < n_tabs; i++) {
+        if (tabs[i].term) {
+            term_hist_close(tabs[i].term);
+        }
+    }
     cur_pane = p;
     active_tab[p] = idx;
     route_update();
@@ -1030,6 +1043,14 @@ void ui_sim_add_tab(int pane, const char *sess)
 void ui_sim_close_tab(int idx)
 {
     close_tab(idx);
+}
+
+/* Sim/test: drive the real scroll key path (kbd.c → kbd_scroll_cb) without
+ * a keyboard. dir: -1 up / 0 jump / +1 down; page: 0 line, 1 page,
+ * 2 Home (oldest), 3 End (newest). */
+void ui_sim_scroll(int dir, int page)
+{
+    kbd_scroll_cb(dir, page);
 }
 
 static void move_tab(int dir)
@@ -3076,21 +3097,41 @@ static void kbd_term_cb(const uint8_t *data, int len)
     /* Runs on the kbd/USB task: copy the route under s_route_mutex — held
      * microseconds by UI event handlers, never during rendering. No display
      * lock here: render bursts (btop) hold it long past any sane kbd wait,
-     * and a dropped keystroke never re-fires. sshmgr's queue is thread-safe. */
+     * and a dropped keystroke never re-fires. sshmgr's queue is thread-safe.
+     * Exception: the scrollback resume rule takes the lock, but only on the
+     * first key after opening the overlay (once per entry). */
     int host, tid;
+    bool hist;
     xSemaphoreTake(s_route_mutex, portMAX_DELAY);
     host = s_route.host;
     tid = s_route.tid;
+    hist = s_route.hist;
     xSemaphoreGive(s_route_mutex);
     if (host < 0 || tid < 0) {
         return;
     }
+    if (hist) {
+        /* Typing anything resumes the live view: close the overlay on the
+         * routed tab (tid scan under the display lock — close_tab mutates
+         * tabs[] there too), then deliver the key normally. */
+        if (lvgl_display_lock(100)) {
+            for (int i = 0; i < n_tabs; i++) {
+                if (tabs[i].tid == tid && tabs[i].term) {
+                    term_hist_close(tabs[i].term);
+                }
+            }
+            lvgl_display_unlock();
+        }
+        xSemaphoreTake(s_route_mutex, portMAX_DELAY);
+        s_route.hist = false;
+        xSemaphoreGive(s_route_mutex);
+    }
     sshm_send_input(host, tid, data, len);
 }
 
-/* Shift+Up/Down/PgUp/PgDn → scroll the active tab. Scrollback is a future
- * feature (term_scroll is currently a no-op); the wiring stays so re-enabling
- * it is a term.c-only change. Called from the kbd task: display lock first. */
+/* PgUp/PgDn (+ Shift+arrows line scroll, Home/End jumps) → scroll the active
+ * tab's scrollback overlay. Called from the kbd task: display lock first.
+ * page: 0 = line, 1 = page, 2 = Home (oldest), 3 = End (newest/live). */
 static void kbd_scroll_cb(int dir, int page)
 {
     if (!lvgl_display_lock(100)) {
@@ -3099,8 +3140,23 @@ static void kbd_scroll_cb(int dir, int page)
     int p = cur_pane;
     int idx = active_tab[p];
     if (idx >= 0 && idx < n_tabs && tabs[idx].term) {
-        int lines = page ? term_rows(tabs[idx].term) : 1;
-        term_scroll(tabs[idx].term, dir * lines);
+        term_t *t = tabs[idx].term;
+        int depth = term_hist_depth(t);
+        if (page == 2) { /* Home: oldest */
+            term_scroll(t, -depth);
+        } else if (page == 3) { /* End: newest = live view */
+            term_scroll(t, depth);
+        } else {
+            int lines = page == 1 ? term_rows(t) : 1;
+            if (dir < 0 && !term_hist_active(t) && !term_hist_open(t)) {
+                lvgl_display_unlock(); /* empty ring: no-op, key not sent */
+                return;
+            }
+            term_scroll(t, dir * lines);
+        }
+        xSemaphoreTake(s_route_mutex, portMAX_DELAY);
+        s_route.hist = term_hist_active(t);
+        xSemaphoreGive(s_route_mutex);
     }
     lvgl_display_unlock();
 }

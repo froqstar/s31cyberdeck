@@ -40,6 +40,8 @@ static const char *TAG = "kbd";
 #define U_UP         0x52
 #define U_PGUP       0x4B
 #define U_PGDN       0x4E
+#define U_HOME       0x4A
+#define U_END        0x4F
 
 #define MOD_LCTRL 0x01
 #define MOD_LSHIFT 0x02
@@ -157,19 +159,32 @@ static void collect_report(kbd_act_t *acts, int *n_act, const uint8_t r[8],
                 (*n_act)++;
                 continue;
             }
-            /* Shift+arrows/PgUp/PgDn scroll the terminal (currently a no-op —
-             * scrollback is a future feature) instead of the cursor sequence. */
+            /* Scrollback navigation. Shift+arrows/PgUp/PgDn = line/page
+             * scroll; BARE PgUp/PgDn/Home/End also scroll (they no longer
+             * reach the terminal as \x1b[5~/\x1b[6~ — uniform client-side
+             * scrollback UX; see openspec add-tab-scrollback). The overlay
+             * close-on-typing rule lives in ui.c kbd_term_cb. */
             int dir = 0, page = 0;
-            if ((mods & MOD_SHIFT) && s_scroll_cb) {
-                switch (u) {
-                case U_UP:   dir = -1; break;
-                case U_DOWN: dir = +1; break;
-                case U_PGUP: dir = -1; page = 1; break;
-                case U_PGDN: dir = +1; page = 1; break;
-                default: break;
+            if (s_scroll_cb) {
+                if (mods & MOD_SHIFT) {
+                    switch (u) {
+                    case U_UP:   dir = -1; break;
+                    case U_DOWN: dir = +1; break;
+                    case U_PGUP: dir = -1; page = 1; break;
+                    case U_PGDN: dir = +1; page = 1; break;
+                    default: break;
+                    }
+                } else {
+                    switch (u) {
+                    case U_PGUP: dir = -1; page = 1; break;
+                    case U_PGDN: dir = +1; page = 1; break;
+                    case U_HOME: page = 2; break; /* oldest */
+                    case U_END:  page = 3; break; /* newest (live) */
+                    default: break;
+                    }
                 }
             }
-            if (dir != 0) {
+            if (dir != 0 || page >= 2) { /* page 2/3 = Home/End jumps (dir 0) */
                 a->kind = ACT_SCROLL;
                 a->dir = dir;
                 a->page = page;

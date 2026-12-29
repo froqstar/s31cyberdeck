@@ -90,7 +90,7 @@ Single view (1024×600)              Split view (2× 512×600)
 ### 3.5 Keyboard
 - Physical UART keyboard → LVGL `lv_group` focus routing for interactive elements (dropdown rows, tabs, buttons, the tmux-name prompt, the WiFi password field). UART wire format = 8-byte USB HID boot report (README → Keyboard); deck decodes reports to key events. No credential input — hosts are discovered from the tailnet peer table at runtime and the deck signs in with its own on-device SSH key (§3.8); the only text prompts are the new-tmux-session name and the WiFi password.
 - **Shortcuts (terminal mode)**: decoded in `kbd.c` before the terminal bytes — overlay/prompt/lock mode swallows them first (the lock field can't be hijacked). **Super+L** → lock screen (§3.7; no-op without a stored password), **Ctrl+T** → new-tab dropdown in the focused view (same as the pane's `+`), **Ctrl+W** → close the selected tab (tmux → detach-vs-kill prompt, shell → silent), **Ctrl+Tab / Ctrl+Shift+Tab** → cycle the focused view's tabs with wrap, **Alt+Tab** → focus the other view (split mode only; Ctrl+T/W/Tab then act on the focused pane — empty pane focuses with nothing selected). Boot-protocol reports carry no auto-repeat: one step per tap. Trade-offs: Ctrl+T/W never reach the shell (readline Ctrl+W dies); AltGr+Tab falls through (Ctrl+Alt chords excluded from the Ctrl branch).
-- **Future: split-toggle shortcut; non-tmux (plain) SSH sessions** alongside tmux views; **terminal scrollback** (key wiring Shift+↑/↓/PgUp/PgDn exists; `term_scroll` is a no-op until implemented). (Shipped: delete tmux session from the picker + detach-vs-kill prompt on tmux tab close (§3.3); brightness control top-bar −/+ buttons, LEDC duty, NVS-persisted; CPU/RAM load in the top bar.)
+- **Future: split-toggle shortcut; non-tmux (plain) SSH sessions** alongside tmux views. (Shipped: delete tmux session from the picker + detach-vs-kill prompt on tmux tab close (§3.3); brightness control top-bar −/+ buttons, LEDC duty, NVS-persisted; CPU/RAM load in the top bar; **terminal scrollback** — see §3.9.)
 
 ### 3.6 WiFi picker (click on the WiFi symbol)
 - Dialog lists the scanned networks. Known networks show a **minus** button at the right → forget (drops the network from the known list; dialog reopens with the updated list).
@@ -109,6 +109,23 @@ Single view (1024×600)              Split view (2× 512×600)
 - One key per deck, used for all hosts; add it to each target host once. Regenerating the key = re-adding the pubkey everywhere.
 - Host-key verification stays **off** — tailnet membership is the safety net; no known_hosts store (explicitly not wanted).
 
+### 3.9 Terminal scrollback
+
+Per-tab ring buffer of the lines that scroll off the top of the screen
+(2 viewport pages, `CONFIG_CYBERDECK_SCROLLBACK_PAGES`, PSRAM ≈ 90 KB/tab at
+128×36). Capture is emulator-level (full-screen scroll-off only — partial
+DECSTBM regions and alt-screen redraws excluded), so tmux and plain-shell
+tabs behave identically; tmux `history-limit`/copy-mode is not involved.
+
+- **PageUp** opens the overlay at the most recent history page (empty ring:
+  no-op); **PageUp/PageDown** page by a full viewport; **Home/End** jump to
+  oldest/newest. Shift+↑/↓ scroll line-wise.
+- While open the view is frozen (live feed keeps filling the ring, no
+  repaint); the cursor is hidden.
+- **Any other keypress** closes the overlay, returns to the live bottom and
+  is delivered to the session (not swallowed). Tab switch closes overlays.
+- History is dropped on a grid resize (font change / split toggle).
+
 ## 4. LVGL v9 widget mapping
 
 | UI element | Widget | Notes |
@@ -121,7 +138,7 @@ Single view (1024×600)              Split view (2× 512×600)
 | WiFi picker | `lv_obj` panel + flat rows | Rows: SSID `lv_label` (click = connect if known, else password dialog) + MDI `minus` icon button at the right for known networks (forget). |
 | WiFi password | `lv_window` + `lv_textarea` (password mode) + Connect/Cancel | For unknown networks; Connect stores as known + connects; Cancel closes. Button row pinned to the bottom via a flex spacer. |
 | Battery voltage | `lv_label` | Plain voltage text at the right edge, no icon (e.g. `3.9V`; 1S pack, 3.0–4.2 V). |
-| Terminal | `lv_canvas` + custom VT100 parser | LVGL has **no** terminal widget. Canvas in PSRAM; port Lee-Stone/esp32s3-lvgl-terminal or write a subset parser (SGR colors, cursor, ?1049 alt-screen, resize). Scrollback: **future feature, currently disabled** — `term_scroll` is a no-op; the Shift+↑/↓/PgUp/PgDn key wiring stays. |
+| Terminal | `lv_canvas` + custom VT100 parser | LVGL has **no** terminal widget. Canvas in PSRAM; port Lee-Stone/esp32s3-lvgl-terminal or write a subset parser (SGR colors, cursor, ?1049 alt-screen, resize). Scrollback: per-tab ring of scroll-off lines (2 pages, PSRAM), PageUp/PageDown frozen overlay (§3.9); `--scrollback` sim harness checks capture/FIFO/exclusions/resume. |
 | Tab bar | `lv_obj` + `LV_FLEX_FLOW_ROW` | One `lv_button` per tab; label `host:session`, truncated when space is tight; active tab = `LV_STATE_CHECKED` styled differently. When full → plus button hidden (§2). |
 | Active view outline | custom draw on the pane (`LV_EVENT_DRAW_POST`) | One `lv_draw_line` polyline: rounded rect around the terminal dipping around the selected tab (§3.4). Screen-space coords, clip = pane bounds. |
 | Tab click (switch/close) | `lv_button` `LV_EVENT_CLICKED` | Active → close tab (+ refcount logic); inactive → activate. |

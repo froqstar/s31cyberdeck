@@ -44,6 +44,13 @@
  * Single-view tabs (no split; content fed per tab): the active-view outline
  * must wrap the terminal + the selected tab in one continuous line:
  *   --png single.ppm --tabs alpha,beta,gamma
+ *
+ * Scrollback (add-tab-scrollback): one tab fed 4 viewport pages of LINE-nnnn,
+ * then the ring/overlay contract is checked in-sim (PASS/FAIL on stderr, ring
+ * dump on stdout for FIFO grep): capture at 2 pages, partial-region + alt-screen
+ * exclusion, PgUp open/page, typing resumes live, End/Home jumps, empty-ring
+ * no-op. --png renders the overlay at the oldest page:
+ *   --png sb.ppm --scrollback
  */
 #include <getopt.h>
 #include <stdbool.h>
@@ -106,6 +113,20 @@ static void send_key(uint32_t code)
         xQueueSend(q, &code, 0);
     }
 }
+
+/* Scrollback test bookkeeping (--scrollback). */
+static int sb_pass = 0, sb_fail = 0;
+static bool sb_png = false; /* overlay shot taken inside the test; skip final */
+#define SBCHK(cond, name)                                                       \
+    do {                                                                         \
+        if (cond) {                                                              \
+            sb_pass++;                                                           \
+            fprintf(stderr, "PASS %s\n", name);                                  \
+        } else {                                                                 \
+            sb_fail++;                                                           \
+            fprintf(stderr, "FAIL %s\n", name);                                  \
+        }                                                                        \
+    } while (0)
 
 /* LVGL tick from the monotonic clock (ms). The device gets its tick from
  * the LVGL adapter; nothing calls lv_tick_inc() in the sim. */
@@ -175,6 +196,7 @@ int main(int argc, char **argv)
     int fontstep = 0; /* step the selected tab's font N times, PPM each step */
     bool closefallback = false;
     bool relock = false;
+    bool scrollback = false;
     bool dump0 = false;
     bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
     bool show_dd = false;
@@ -206,10 +228,11 @@ int main(int argc, char **argv)
         {"fontstep", required_argument, 0, 'F'},
         {"closefallback", no_argument, 0, 'Q'},
         {"relock", no_argument, 0, 'R'},
+        {"scrollback", no_argument, 0, 'B'},
         {0, 0, 0, 0},
     };
     int o;
-    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:T:X:i:I:F:QR", opts, NULL)) != -1) {
+    while ((o = getopt_long(argc, argv, "p:S:v:t:u:dwjnke:Ds:J:L:f:g:G:H:T:X:i:I:F:QR:B", opts, NULL)) != -1) {
         switch (o) {
         case 'p': png = optarg; break;
         case 'S': seconds = atoi(optarg); break;
@@ -237,6 +260,7 @@ int main(int argc, char **argv)
         case 'F': fontstep = atoi(optarg); break;
         case 'Q': closefallback = true; break;
         case 'R': relock = true; break;
+        case 'B': scrollback = true; break;
         }
     }
 
@@ -302,7 +326,7 @@ int main(int argc, char **argv)
          * the normal UI: get past the lock screen (stored password) first,
          * like the steps path does. */
         if (((show_dd || ddsess_arg || sshkey || closefallback || tabs_arg ||
-              split_arg) ||
+              split_arg || scrollback) ||
              (prov_arg && !strchr(prov_arg, ','))) &&
             ui_lock_active()) {
             for (const char *p = prov_password(); *p; p++) {
@@ -397,6 +421,7 @@ int main(int argc, char **argv)
     bool closefb_sent = false;
     bool relock_sent = false;
     bool tabs_sent = false;
+    bool sb_sent = false;
     for (;;) {
         double el = (double)(esp_timer_get_time() - t0) / 1e6;
         if (type_arg && !type_sent && el > 0.4) {
@@ -590,6 +615,79 @@ int main(int argc, char **argv)
                 lvgl_display_unlock();
             }
         }
+        if (scrollback && !sb_sent && el > 1.2) {
+            /* Scrollback contract (openspec add-tab-scrollback): feed 4 pages,
+             * check capture/FIFO/exclusions/overlay/resume. Ring dump goes to
+             * stdout (grep for the FIFO bounds); PASS/FAIL to stderr. */
+            sb_sent = true;
+            if (lvgl_display_lock(100)) {
+                ui_sim_add_tab(0, "sb");
+                for (int k = 0; k < 8; k++) {
+                    usleep(6000);
+                    lv_timer_handler();
+                }
+                term_t *t = ui_sim_tab_term(0);
+                int rows = term_rows(t);
+                char line[64];
+                for (int i = 1; i <= rows * 4; i++) {
+                    int m = snprintf(line, sizeof line, "LINE-%04d\r\n", i);
+                    term_feed(t, (const uint8_t *)line, m);
+                }
+                for (int k = 0; k < 8; k++) {
+                    usleep(6000);
+                    lv_timer_handler();
+                }
+                SBCHK(term_hist_depth(t) == rows * 2, "ring full at 2 pages");
+                /* partial scroll region: repaints inside it are not history */
+                int d0 = term_hist_depth(t);
+                term_feed(t, (const uint8_t *)"\x1b[1;20r", 7);
+                for (int i = 0; i < 40; i++) {
+                    term_feed(t, (const uint8_t *)"\n", 1);
+                }
+                term_feed(t, (const uint8_t *)"\x1b[r", 3);
+                SBCHK(term_hist_depth(t) == d0, "partial region excluded");
+                /* alt screen: app redraws, not output history */
+                term_feed(t, (const uint8_t *)"\x1b[?1049h", 8);
+                for (int i = 0; i < 40; i++) {
+                    term_feed(t, (const uint8_t *)"\n", 1);
+                }
+                term_feed(t, (const uint8_t *)"\x1b[?1049l", 8);
+                SBCHK(term_hist_depth(t) == d0, "alt screen excluded");
+                /* overlay: open, page to oldest, shot */
+                ui_sim_scroll(-1, 1);
+                SBCHK(term_hist_active(t), "PgUp opens overlay");
+                ui_sim_scroll(-1, 1);
+                SBCHK(term_hist_active(t), "PgUp pages toward oldest");
+                if (png) {
+                    lv_refr_now(g_disp);
+                    dump_ppm(png);
+                    sb_png = true;
+                }
+                /* typing resumes live (real kbd_term_cb path) */
+                kbd_term_cb_t tcb = uistub_get_term_cb();
+                if (tcb) {
+                    tcb((const uint8_t *)"q", 1);
+                }
+                SBCHK(!term_hist_active(t), "typing resumes live");
+                /* End closes, Home opens at oldest */
+                ui_sim_scroll(-1, 1);
+                ui_sim_scroll(0, 3);
+                SBCHK(!term_hist_active(t), "End closes overlay");
+                ui_sim_scroll(0, 2);
+                SBCHK(term_hist_active(t), "Home opens at oldest");
+                ui_sim_scroll(0, 3);
+                /* empty ring: PgUp is a no-op, not an overlay */
+                ui_sim_add_tab(0, "sb2");
+                term_t *t2 = ui_sim_tab_term(1);
+                ui_sim_scroll(-1, 1);
+                SBCHK(t2 && !term_hist_active(t2), "empty ring: PgUp no-op");
+                fprintf(stderr, "--- ring dump (oldest first) ---\n");
+                term_hist_dump(t);
+                fprintf(stderr, "--- scrollback: %d pass, %d fail ---\n",
+                        sb_pass, sb_fail);
+                lvgl_display_unlock();
+            }
+        }
         if (relock && !relock_sent && el > 2.0) {
             /* Wake-from-sleep path: re-open the lock over the normal UI. */
             relock_sent = true;
@@ -621,7 +719,7 @@ int main(int argc, char **argv)
         lv_refr_now(g_disp);
         lvgl_display_unlock();
     } /* force a synchronous refresh into g_fb */
-    if (png) {
+    if (png && !sb_png) {
         dump_ppm(png);
     }
     fprintf(stderr, "prov store: name='%s' pw='%s'\n",

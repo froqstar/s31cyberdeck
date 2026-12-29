@@ -8,7 +8,8 @@
  * Supported: printables, CR/LF/BS/TAB, cursor move (CUP/CUU/CUD/CUF/CUB),
  * ED/EL/ECH/DCH/ICH, IL/DL, scroll region (DECSTBM), SGR (16/256/24-bit,
  * bold/underline/reverse), ?25 cursor, ?1049 alt screen, save/restore cursor.
- * No scrollback (ring removed for PSRAM headroom; term_scroll is a no-op).
+ * Scrollback: per-tab ring of full-screen scroll-off lines (2 viewport pages,
+ * Kconfig, PSRAM); PageUp/PageDown move a frozen overlay through it.
  * Not supported (deliberately): OSC colors, wide chars, mouse. */
 
 typedef struct term_s term_t;
@@ -38,5 +39,24 @@ int term_rows(const term_t *t);
 void term_dump_grid(const term_t *t);
 lv_obj_t *term_obj(const term_t *t);
 
-/* No scrollback: kept for API compatibility, does nothing. */
+/* ---- scrollback ---- */
+
+/* History lines stored (ring depth, <= pages × rows). */
+int term_hist_depth(const term_t *t);
+
+/* True while the overlay is open (view frozen in history). */
+bool term_hist_active(const term_t *t);
+
+/* PageUp from live: open the overlay at the most recent history page.
+ * False (no-op) when the ring is empty. */
+bool term_hist_open(term_t *t);
+
+/* Leave the overlay → live view (no-op when already live). */
+void term_hist_close(term_t *t);
+
+/* Move the overlay view by delta lines (negative = towards older history).
+ * Clamped to [0, depth]; 0 = live view. */
 void term_scroll(term_t *t, int delta_lines);
+
+/* Sim/test: dump the ring as plain text (oldest first). */
+void term_hist_dump(const term_t *t);

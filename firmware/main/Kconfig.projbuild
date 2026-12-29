@@ -62,6 +62,16 @@ config CYBERDECK_BAT_ADC_GPIO
     int "Battery ADC GPIO (BAT_ADC net; -1 = disable voltage label)"
     default -1
 
+config CYBERDECK_SCROLLBACK_PAGES
+    int "Terminal scrollback history (viewport pages per tab)"
+    default 2
+    help
+        Per-tab ring of lines that scroll off the top of the screen, viewed
+        with PageUp/PageDown (frozen overlay; any keypress resumes live).
+        Cost: pages x rows x cols x 10 B in PSRAM — at 128x36 and 2 pages
+        ~90 KB per tab. History is dropped on a grid resize (font change /
+        split toggle). 0 disables the ring.
+
 config CYBERDECK_PERF
     bool "Perf measurement instrumentation (stats task + feed counter + autotest)"
     default n

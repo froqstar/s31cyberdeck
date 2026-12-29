@@ -6,8 +6,13 @@
  * LV_EVENT_DRAW_MAIN handler: background rect, per-cell bg rects, styled text
  * runs, cursor.
  *
- * No scrollback: the ~1 MB/tab ring was removed for PSRAM headroom; each feed
- * invalidates only its touched row band (term_scroll is a no-op).
+ * Scrollback: per-tab ring of the lines that scroll off the top of the full
+ * screen (scroll_up with top==0, bottom==rows-1, main screen only). Ring size
+ * = CONFIG_CYBERDECK_SCROLLBACK_PAGES viewport pages (PSRAM). PageUp/PageDown
+ * (kbd_scroll_cb) move a frozen overlay through history: term_scroll() shifts
+ * the view, term_hist_open/close enter/leave; while the overlay is open the
+ * live feed keeps filling the ring but stops invalidating (frozen view). Any
+ * other keypress closes it (ui.c kbd_term_cb) and is delivered to the session.
  *
  * Supported: printables, CR/LF/BS/TAB, CUP/CUU/CUD/CUF/CUB/CHA/VPA, ED, EL,
  * ECH, DCH, ICH, IL/DL/SD, DECSTBM, SGR (16/256/true, bold/underline/reverse),
@@ -27,6 +32,11 @@
 #endif
 #include "perf.h"
 #include "term.h"
+
+/* Kconfig (firmware) or fallback (sim builds without sdkconfig symbol) */
+#ifndef CONFIG_CYBERDECK_SCROLLBACK_PAGES
+#define CONFIG_CYBERDECK_SCROLLBACK_PAGES 2
+#endif
 
 
 typedef struct {
@@ -68,6 +78,14 @@ struct term_s {
     int p_params[16]; /* CSI parameters */
     int p_pn;         /* CSI parameter count */
     bool p_priv;      /* CSI '?' private flag */
+    /* Scrollback ring: hist_cap rows of history (pages × rows), FIFO.
+     * hist_off = view offset in lines from the live bottom: 0 = live view,
+     * N > 0 = overlay showing history (virtual row hist_count - N at top). */
+    cell_t *hist;
+    int hist_cap;
+    int hist_head;  /* ring index of the oldest stored row */
+    int hist_count; /* rows stored (<= hist_cap) */
+    int hist_off;
 };
 
 static lv_color_t term_fg_def(void)
@@ -149,6 +167,51 @@ static void clear_screen(term_t *t)
     mark_dirty(t, 0, t->rows - 1);
 }
 
+/* ---------- scrollback ring ---------- */
+
+/* Push one departing row (cols cells) into the ring; FIFO-evict at capacity. */
+static void hist_push(term_t *t, const cell_t *row)
+{
+    if (!t->hist) {
+        return;
+    }
+    size_t rb = (size_t)t->cols * sizeof(cell_t);
+    if (t->hist_count < t->hist_cap) {
+        memcpy(t->hist + (size_t)((t->hist_head + t->hist_count) % t->hist_cap) * t->cols,
+               row, rb);
+        t->hist_count++;
+    } else {
+        memcpy(t->hist + (size_t)t->hist_head * t->cols, row, rb);
+        t->hist_head = (t->hist_head + 1) % t->hist_cap;
+    }
+}
+
+/* Ring row v (0 = oldest stored) as a cell pointer. */
+static const cell_t *hist_row(const term_t *t, int v)
+{
+    return t->hist + (size_t)((t->hist_head + v) % t->hist_cap) * t->cols;
+}
+
+static void hist_alloc(term_t *t)
+{
+    heap_caps_free(t->hist);
+    t->hist = NULL;
+    t->hist_head = t->hist_count = t->hist_off = 0;
+    t->hist_cap = t->rows * CONFIG_CYBERDECK_SCROLLBACK_PAGES;
+    if (t->hist_cap <= 0 || t->cols <= 0) {
+        return;
+    }
+    size_t n = (size_t)t->hist_cap * t->cols * sizeof(cell_t);
+    /* Cold data (read only while the overlay is open): PSRAM-first, unlike
+     * the live grid which prefers internal SRAM for draw speed. */
+    t->hist = heap_caps_malloc_prefer(n, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL);
+    if (!t->hist) {
+        t->hist_cap = 0;
+        ESP_LOGW("term", "scrollback ring alloc failed (%u B) — no history",
+                 (unsigned)n);
+    }
+}
+
 static void scroll_up(term_t *t, int top, int bottom, int n)
 {
     cell_t *s = screen(t);
@@ -157,6 +220,15 @@ static void scroll_up(term_t *t, int top, int bottom, int n)
     }
     if (n > bottom - top + 1) {
         n = bottom - top + 1;
+    }
+    /* History capture: only full-screen scrolls on the main screen are output
+     * history. Partial regions (tmux pane repaints inside DECSTBM subsets)
+     * and the alt screen (vim & friends redraw) do not feed the ring. */
+    bool capture = t->hist && top == 0 && bottom == t->rows - 1 && !t->alt;
+    if (capture) {
+        for (int y = top; y < top + n; y++) {
+            hist_push(t, &s[(size_t)y * t->cols]);
+        }
     }
     mark_dirty(t, top, bottom);
     for (int y = top; y + n <= bottom; y++) {
@@ -638,8 +710,10 @@ void term_feed(term_t *t, const uint8_t *data, int len)
     t->p_pn = pn;
     t->p_priv = priv;
     /* Invalidate the touched row band: a full-widget redraw costs ~120 ms,
-     * a one-row echo a few ms. Every cell-writing op marks its rows. */
-    if (t->dirty_y0 >= 0) {
+     * a one-row echo a few ms. Every cell-writing op marks its rows. While
+     * the scrollback overlay is open the view is frozen — the ring keeps
+     * filling but the screen does not repaint until the overlay closes. */
+    if (t->dirty_y0 >= 0 && t->hist_off == 0) {
         lv_area_t full;
         lv_obj_get_content_coords(t->obj, &full);
         lv_area_t a = {
@@ -1148,16 +1222,29 @@ static void term_draw_cb(lv_event_t *e)
     cell_t *s = screen(t);
     char textbuf[256];
 
+    /* Scrollback overlay: hist_off > 0 renders frozen history (ring rows)
+     * stitched with the top of the live screen; the cursor is hidden. */
+    bool ov = t->hist_off > 0 && t->hist_count > 0;
+    int vt0 = ov ? t->hist_count - t->hist_off : 0;
+
     for (int y = 0; y < t->rows; y++) {
         /* PSRAM row locality: the cell loop touches each cell 2-3x (run scan,
          * text copy); over the octal-PSRAM bus contending with RGB scanout,
          * a 1 KB stack copy per row is faster than scattered PSRAM reads. */
         cell_t rowbuf[TERM_MAX_COLS];
         const cell_t *rowp = rowbuf;
-        if (t->cols <= TERM_MAX_COLS) {
-            memcpy(rowbuf, s + (size_t)y * t->cols, (size_t)t->cols * sizeof(cell_t));
+        const cell_t *src;
+        if (ov) {
+            int v = vt0 + y;
+            src = (v < t->hist_count) ? hist_row(t, v)
+                                      : s + (size_t)(v - t->hist_count) * t->cols;
         } else {
-            rowp = s + (size_t)y * t->cols;
+            src = s + (size_t)y * t->cols;
+        }
+        if (t->cols <= TERM_MAX_COLS) {
+            memcpy(rowbuf, src, (size_t)t->cols * sizeof(cell_t));
+        } else {
+            rowp = src;
         }
         int x = 0;
         while (x < t->cols) {
@@ -1258,8 +1345,8 @@ static void term_draw_cb(lv_event_t *e)
         }
     }
 
-    /* cursor */
-    if (t->cursor_visible && t->cx < t->cols && t->cy < t->rows) {
+    /* cursor (hidden while the scrollback overlay is open) */
+    if (!ov && t->cursor_visible && t->cx < t->cols && t->cy < t->rows) {
         int x = t->cx, y = t->cy;
         draw_cell_bg(layer, ox, oy, t, x, y, 1, t->pen_fg);
         const cell_t *c = &s[y * t->cols + x];
@@ -1372,6 +1459,7 @@ void term_set_grid(term_t *t, int cols, int rows, const lv_font_t *font)
     t->cols = cols;
     t->rows = rows;
     alloc_cells(t);
+    hist_alloc(t); /* ring sized by the new grid; history dropped on resize */
     proc_free(t);
     proc_build(t);
     clear_screen(t);
@@ -1412,6 +1500,7 @@ void term_destroy(term_t *t)
     if (t->cells_alt) {
         heap_caps_free(t->cells_alt);
     }
+    heap_caps_free(t->hist);
     proc_free(t);
     free(t);
 }
@@ -1455,10 +1544,78 @@ lv_obj_t *term_obj(const term_t *t)
     return t ? t->obj : NULL;
 }
 
-/* Scrollback: future feature (removed buffers freed drawing headroom). The
- * key wiring (Shift+↑/↓/PgUp/PgDn) stays; re-enabling = implement here. */
+/* ---------- scrollback API ---------- */
+
+int term_hist_depth(const term_t *t)
+{
+    return t ? t->hist_count : 0;
+}
+
+bool term_hist_active(const term_t *t)
+{
+    return t && t->hist_off > 0 && t->hist_count > 0;
+}
+
+/* PageUp from the live view: open the overlay at the most recent history
+ * page (bottom of history at the viewport bottom). False = nothing stored. */
+bool term_hist_open(term_t *t)
+{
+    if (!t || t->hist_count == 0) {
+        return false;
+    }
+    t->hist_off = t->hist_count < t->rows ? t->hist_count : t->rows;
+    lv_obj_invalidate(t->obj);
+    return true;
+}
+
+void term_hist_close(term_t *t)
+{
+    if (!t || t->hist_off == 0) {
+        return;
+    }
+    t->hist_off = 0;
+    lv_obj_invalidate(t->obj);
+}
+
+/* Move the overlay view by delta lines (negative = towards older history).
+ * Clamped to [0, depth]; reaching 0 closes the overlay (live view). */
 void term_scroll(term_t *t, int delta_lines)
 {
-    (void)t;
-    (void)delta_lines;
+    if (!t) {
+        return;
+    }
+    int off = t->hist_off - delta_lines;
+    if (off < 0) {
+        off = 0;
+    }
+    if (off > t->hist_count) {
+        off = t->hist_count;
+    }
+    if (off == t->hist_off) {
+        return;
+    }
+    t->hist_off = off;
+    lv_obj_invalidate(t->obj);
+}
+
+/* Sim/test: dump the ring as plain text (oldest first). */
+void term_hist_dump(const term_t *t)
+{
+    if (!t || !t->hist) {
+        return;
+    }
+    for (int v = 0; v < t->hist_count; v++) {
+        const cell_t *r = hist_row(t, v);
+        char line[512];
+        int n = 0;
+        for (int x = 0; x < t->cols && n < 500; x++) {
+            uint16_t c = r[x].ch;
+            line[n++] = c >= 0x20 && c < 0x7f ? (char)c : '?';
+        }
+        while (n > 0 && line[n - 1] == ' ') {
+            n--;
+        }
+        line[n] = '\0';
+        printf("%s\n", line);
+    }
 }

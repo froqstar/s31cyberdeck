@@ -53,3 +53,5 @@ void ui_sim_kill_confirm(const char *name);
  * and close the tab at idx through the real close path. */
 void ui_sim_add_tab(int pane, const char *sess);
 void ui_sim_close_tab(int idx);
+/* Drive the scroll key path (dir -1/0/+1, page 0 line / 1 page / 2 Home / 3 End) */
+void ui_sim_scroll(int dir, int page);
