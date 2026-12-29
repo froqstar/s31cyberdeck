@@ -8,9 +8,6 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 
-#include <stdlib.h>
-#include <time.h>
-
 #include "display.h"
 #include "kbd.h"
 #include "ml.h"
@@ -32,10 +29,6 @@ void app_main(void)
     }
 
     prov_init();
-    /* Local timezone for the top-bar clock (lwIP SNTP sets UTC system time;
-     * newlib applies TZ on localtime). Germany: CET, EU DST rules. */
-    setenv("TZ", "CET-2CEST,M3.5.0/2,M10.5.0/3", 1);
-    tzset();
     ESP_ERROR_CHECK(net_init());
     ESP_ERROR_CHECK(display_init());
 

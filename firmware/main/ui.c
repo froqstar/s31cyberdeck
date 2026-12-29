@@ -2651,9 +2651,10 @@ static void refresh_topbar(void)
 }
 
 /* 24 h clock, far right of the top bar. time() is the SNTP-synced system
- * clock (lwIP SNTP sets it on first sync); before any sync it sits at ~1970,
- * so show a placeholder instead of a bogus 01:00. TZ is set once in
- * app_main (Germany, CET/CEST) — localtime renders local time. */
+ * clock (net.c starts lwIP SNTP; it sets UTC). Rendered with localtime()
+ * and no TZ set => UTC for now (a timezone setting is a future item).
+ * Before any sync time() sits at ~1970, so show a placeholder instead of
+ * a bogus 00:00. */
 static void refresh_clock(void)
 {
     if (!clock_lbl) {

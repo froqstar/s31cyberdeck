@@ -59,7 +59,6 @@ CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 CONFIG_ML_ENABLE_CONFIG_HTTPD=y
 CONFIG_ML_CONFIG_HTTPD_OTA=y
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
-# Top-bar clock: lwIP SNTP sets the system time on first sync (ui.c reads
-# time(); TZ = Germany is set in app_main). Placeholder "--:--" until synced.
-CONFIG_LWIP_SNTP_ENABLED=y
-CONFIG_LWIP_SNTP0_HOST="pool.ntp.org"
+# Top-bar clock: lwIP SNTP (started explicitly in net.c — IDF 6.1 has no
+# LWIP_SNTP_ENABLED Kconfig; the sntp module is compiled but never started
+# without esp_netif_sntp_init). Server = pool.ntp.org, set in net.c too.

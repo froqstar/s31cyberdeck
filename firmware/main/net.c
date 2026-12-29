@@ -18,6 +18,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -85,6 +86,36 @@ static int s_cur_rssi = 0;
 
 static adc_oneshot_unit_handle_t s_adc;
 static bool s_adc_ok = false;
+
+/* ---- SNTP (top-bar clock) ----
+ * IDF 6.1 has no LWIP_SNTP_ENABLED Kconfig: lwIP always compiles sntp but
+ * NOTHING starts it — esp_netif_sntp_init/start is the switch. Init once in
+ * net_init; every GOT_IP restarts it (sntp_stop+sntp_init), because the
+ * boot-time first request can fire before DHCP/DNS is up (DNS failure just
+ * defers to the 1 h update delay otherwise) and after every wifi reconnect. */
+static bool s_sntp_ready;
+
+static void sntp_init(void)
+{
+    static const esp_sntp_config_t cfg = {
+        .smooth_sync = false,
+        .server_from_dhcp = false,
+        .wait_for_sync = false,
+        .start = true,
+        .sync_cb = NULL,
+        .renew_servers_after_new_IP = false,
+        .ip_event_to_renew = IP_EVENT_STA_GOT_IP,
+        .index_of_first_server = 0,
+        .num_of_servers = 1,
+        .servers = {"pool.ntp.org"},
+    };
+    esp_err_t e = esp_netif_sntp_init(&cfg);
+    if (e == ESP_OK) {
+        s_sntp_ready = true;
+    } else {
+        ESP_LOGW(TAG, "sntp init: %s", esp_err_to_name(e));
+    }
+}
 
 /* ---------- known networks (NVS "netkn") ---------- */
 
@@ -368,6 +399,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         if (ev && (!s_sta_netif || ev->esp_netif == s_sta_netif)) {
             snprintf(s_cur_ip, sizeof(s_cur_ip), IPSTR, IP2STR(&ev->ip_info.ip));
             dns_apply(); /* DHCP wrote its (possibly dead) server into MAIN */
+            if (s_sntp_ready) {
+                esp_netif_sntp_start(); /* fresh request now that DNS works */
+            }
         }
         ESP_LOGI(TAG, "got IP %s", s_cur_ip);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
@@ -472,6 +506,7 @@ esp_err_t net_init(void)
         ESP_LOGE(TAG, "wifi sta netif");
         return ESP_FAIL;
     }
+    sntp_init();
     dns_init_override();
     s_wifi_eg = xEventGroupCreate();
     s_scan_lock = xSemaphoreCreateMutex();
