@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -132,6 +133,7 @@ static lv_obj_t *ssid_lbl = NULL, *wifi_lbl = NULL, *volt_lbl = NULL;
 static lv_obj_t *cpu_lbl = NULL;
 static lv_obj_t *bright_lbl = NULL;
 static lv_obj_t *font_lbl = NULL;
+static lv_obj_t *clock_lbl = NULL;
 
 /* dropdown state */
 typedef enum { DD_HOSTS, DD_AWAIT, DD_SESS } dd_state_t;
@@ -2648,6 +2650,27 @@ static void refresh_topbar(void)
     }
 }
 
+/* 24 h clock, far right of the top bar. time() is the SNTP-synced system
+ * clock (lwIP SNTP sets it on first sync); before any sync it sits at ~1970,
+ * so show a placeholder instead of a bogus 01:00. TZ is set once in
+ * app_main (Germany, CET/CEST) — localtime renders local time. */
+static void refresh_clock(void)
+{
+    if (!clock_lbl) {
+        return;
+    }
+    time_t t = time(NULL);
+    if (t < 1700000000) { /* pre-2023-11 = unsynced */
+        lv_label_set_text(clock_lbl, "--:--");
+        return;
+    }
+    struct tm tm;
+    localtime_r(&t, &tm);
+    char cb[16];
+    strftime(cb, sizeof(cb), "%H:%M", &tm);
+    lv_label_set_text(clock_lbl, cb);
+}
+
 /* ---- keyboard indev ---- */
 
 /* ESC closes the topmost open dialog. Order = likely stacking, deepest last
@@ -2821,6 +2844,8 @@ static void build_ui(void)
     lv_obj_t *key_btn = mk_icon_btn_big(topbar, MDI_KEY, C_TERM, C_FG, sshkey_open_cb, NULL, 4);
     lv_obj_set_style_bg_opa(key_btn, LV_OPA_TRANSP, 0);
     lv_obj_align(lv_obj_get_child(key_btn, 0), LV_ALIGN_CENTER, 0, TB_ICON_DY);
+    /* 24 h clock: very last child = far right of the bar */
+    clock_lbl = mk_label(topbar, "--:--");
 
     content = lv_obj_create(root);
     lv_obj_set_size(content, LV_PCT(100), LV_PCT(100));
@@ -3027,6 +3052,7 @@ static void ui_task(void *arg)
             last_cpu = now;
             if (lvgl_display_lock(100)) {
                 refresh_cpu();
+                refresh_clock();
                 lvgl_display_unlock();
             }
         }
@@ -3239,6 +3265,7 @@ void ui_init(void)
     kbd_set_shortcut_cb(kbd_shortcut_cb);
 
     build_ui();
+    refresh_clock(); /* show the time immediately; ui_task keeps it current */
 
 #if CONFIG_CYBERDECK_TAILSCALE
     if (!prov_complete()) {
