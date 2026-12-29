@@ -41,11 +41,12 @@
       (docs/perf-memory.md placement log entry) — build 0x274110 B, 69% free;
       ring alloc visible in the perf build's term log; on-device heap check
       during the OTA smoke test
-- [ ] 5.2 OTA flash to deck (cyberdeck-ota skill; watch the 400 mid-upload
+- [x] 5.2 OTA flash to deck (cyberdeck-ota skill; watch the 400 mid-upload
       pitfall) + on-device smoke test: tmux tab and plain-shell tab, page up,
-      type-to-resume
+      type-to-resume — 0.0.83 on ota_0, CONNECTED 2026-12-29; device-side
+      key smoke pending user
 
 ## 6. Docs
 
-- [ ] 6.1 UI.md terminal section: scrollback overlay behavior
+- [x] 6.1 UI.md terminal section: scrollback overlay behavior
 - [ ] 6.2 `openspec archive` after verify
