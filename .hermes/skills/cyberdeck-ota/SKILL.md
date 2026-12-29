@@ -108,6 +108,14 @@ too so departed peers free slots.
 
 ## Pitfalls
 
+- **Top-bar clock stuck at `--:--`:** IDF 6.1 has NO `LWIP_SNTP_ENABLED`
+  Kconfig (only MAX_SERVERS/UPDATE_DELAY/STARTUP_DELAY…) — lwIP compiles
+  sntp always but nothing starts it; sdkconfig lines are silent no-ops.
+  Start it in code: `esp_netif_sntp_init()` (net.c) + restart via
+  `esp_netif_sntp_start()` on every STA GOT_IP — the boot-time first
+  request can fire before DHCP/DNS, and a DNS failure just defers to the
+  1 h update delay. Clock renders UTC (localtime, no TZ set) until a
+  timezone setting exists.
 - **Host list (tailnet peers → SSH dropdown):** `ml_refresh_hosts()` in main/ml.c
   filters online peers; `SSHM_MAX_HOSTS` (sshmgr.h) caps slots (~70 KB PSRAM each,
   now 8). Two 2026-12-27 bugs fixed: (1) the cap clamped the *scan window* before
@@ -135,7 +143,13 @@ too so departed peers free slots.
   (`esptool erase_region 0x14000 0x2000`) or push one OTA round-trip.
 - **Root `sdkconfig` wins over defaults** for symbols already present in it
   (it is gitignored, holds credentials). After changing Kconfig defaults,
-  back it up, delete it, rebuild.
+  back it up, delete it, rebuild. Symbols ABSENT from the root sdkconfig
+  (e.g. a newly added `CONFIG_LWIP_SNTP_ENABLED`) still come from the
+  defaults files — no sdkconfig surgery needed for those.
+- **`sdkconfig.defaults.app` ends in `.app`** — the patch/write tools treat
+  that as a binary Office extension and refuse to overwrite it. Append with
+  `printf '%s\n' 'CONFIG_…=y' >> sdkconfig.defaults.app` in the terminal
+  instead (it is plain text; only the tooling is fooled).
 - `ML_CONFIG_HTTPD_PASSWORD` empty = auth off (patched MicroLink), not a
   generated password — unpatched MicroLink would generate one instead.
 - While the running image is `PENDING_VERIFY`, `esp_ota_begin` fails
