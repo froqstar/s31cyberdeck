@@ -43,10 +43,10 @@
       during the OTA smoke test
 - [x] 5.2 OTA flash to deck (cyberdeck-ota skill; watch the 400 mid-upload
       pitfall) + on-device smoke test: tmux tab and plain-shell tab, page up,
-      type-to-resume — 0.0.83 on ota_0, CONNECTED 2026-12-29; device-side
-      key smoke pending user
+      type-to-resume — 0.0.83, CONNECTED 2026-12-29; device smoke OK (user;
+      one off-by-one found + fixed: opening PageUp used to also page up)
 
 ## 6. Docs
 
 - [x] 6.1 UI.md terminal section: scrollback overlay behavior
-- [ ] 6.2 `openspec archive` after verify
+- [x] 6.2 `openspec archive` after verify
