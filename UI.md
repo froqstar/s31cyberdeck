@@ -31,7 +31,7 @@ Single view (1024×600)              Split view (2× 512×600)
 - **Top bar** (~37 px, spans full screen width, square corners): below it a 5 px **black** strip separates it from the terminal views (was 10 px grey).
   - Left: **split toggle** button (~32×32), then **◀ / ▶ arrow buttons** right of it.
   - Arrows move the active tab: one position left/right within the current view's tab list; when the active tab is already at the start/end of the current view's tabs, the arrow moves it to the other view's tab list (end/beginning there). No-op in single mode at the edges.
-  - Far right: **brightness** buttons — MDI `minus` U+F0374 (dim) / `plus` U+F0415 (bright), 10 % steps 10–100 % (backlight LEDC duty, `display.c`) — with the current **percent** label between them; left of those the **font size** buttons (same −/+ glyphs, size label `16px` between) stepping the **selected tab's** terminal font through 12/14/16/18/20 px (re-grid `term_set_grid` + `sshm_resize_tab` PTY resize; in-memory per tab, no persistence — tabs are ephemeral; `--` when no tab is selected), then the **battery voltage** as plain text (e.g. `3.9V`, 1S pack), and the **key** icon (MDI `key` U+F0306 → SSH public-key panel, §3.8) at the very right edge. Left of those: **network name** label as `ssid/ip` (WiFi name + LAN IPv4, not the tailnet IP) and the **WiFi percent** `WiFi NN%` (one space after `WiFi`; linear from RSSI: −100 dBm → 0 %, −50 → 100 %; `WiFi --` when disconnected; clickable → opens the WiFi picker, §3.6), right next to the CPU/PSRAM load label `CPU a/b% RAM p%`.
+  - Far right: **brightness** buttons — MDI `minus` U+F0374 (dim) / `plus` U+F0415 (bright), 10 % steps 10–100 % (backlight LEDC duty, `display.c`) — with the current **percent** label between them; left of those the **font size** buttons (same −/+ glyphs, size label `16px` between) stepping the **selected tab's** terminal font through 12/14/16/18/20 px (re-grid `term_set_grid` + `sshm_resize_tab` PTY resize; persisted per tab in the session log, §3.10; `--` when no tab is selected), then the **battery voltage** as plain text (e.g. `3.9V`, 1S pack), and the **key** icon (MDI `key` U+F0306 → SSH public-key panel, §3.8) at the very right edge. Left of those: **network name** label as `ssid/ip` (WiFi name + LAN IPv4, not the tailnet IP) and the **WiFi percent** `WiFi NN%` (one space after `WiFi`; linear from RSSI: −100 dBm → 0 %, −50 → 100 %; `WiFi --` when disconnected; clickable → opens the WiFi picker, §3.6), right next to the CPU/PSRAM load label `CPU a/b% RAM p%`.
 - **Tab bar**: bottom of each pane, fixed height ~40 px. Tabs left→right, **plus button rightmost**. When the bar is full, the plus button is hidden (no overflow scrolling).
 - **Terminal area**: remainder of the pane (below top bar, above tab bar).
 - **Theme**: dark grey (background `#24262a`, panels `#2e3238`, buttons `#3a4046`, terminal `#000000` (pure black)), white text/icons, neon green `#39ff14` only for: panel borders, dialog action buttons (Create, plug), and the **active view outline** (§3.4). Active tab: black bg merging with the terminal, no accent underline. **Top bar: plain black (`#000000`) bg**; its glyph buttons use the same black so the bar reads uniform. **Split mode: no divider** — the two terminals touch (flex gap 0). Tab bar keeps the grey bg.
@@ -126,13 +126,33 @@ tabs behave identically; tmux `history-limit`/copy-mode is not involved.
   is delivered to the session (not swallowed). Tab switch closes overlays.
 - History is dropped on a grid resize (font change / split toggle).
 
+### 3.10 Session restore
+
+Tabs are tmux views, so session state lives on the remote host — the deck only
+needs to remember **which** tabs were open. A persistent tab log (`sess.c`,
+NVS namespace `sesskn`) holds one entry per tab: short hostname, tmux session
+name (or `shell`), tmux flag, font size. Maintained by event: append on tab
+open, remove on tab close (any path — click, Ctrl+W, EOF, failed open), update
+on font change. Cap = MAX_TABS (12); duplicate host+session entries collapse.
+
+- **Trigger**: every host-list rebuild (tailnet CONNECTED + peer online/offline
+  changes, `ml_hosts_changed()`). Entries whose host is online reopen as a
+  **flat list in pane 0** — pane/split layout is not persisted. Entries whose
+  host is offline stay logged and retry on the next host-list change.
+- **Re-open** goes through the normal add path (`tmux new -A -s NAME`
+  attach-or-create): a tmux session that died while the deck was off is
+  recreated; a plain-shell tab reconnects. Per-tab font size is restored.
+- A restored tab closes through the normal close path and leaves the log.
+  Verified in the UI sim (`--restore`): 2 tmux + 1 shell tab on online hosts
+  reopen, an offline-host entry stays logged without a tab.
+
 ## 4. LVGL v9 widget mapping
 
 | UI element | Widget | Notes |
 |---|---|---|
 | Root / panes | `lv_screen` + `lv_obj` flex containers | Root = flex column: top bar fixed, content row (`LV_FLEX_FLOW_ROW`, split or single) flex-grow; pane = flex column: terminal `flex_grow`, tab bar fixed 40 px. |
 | Top bar | `lv_obj` + `LV_FLEX_FLOW_ROW` | Left cluster: split toggle, ◀, ▶ (`lv_button`s, 30 px icon font); right cluster: CPU/PSRAM load label (`CPU a/b% RAM p%`) + `WiFi NN%` button + SSID `lv_label` (`ssid/ip`, LAN IPv4) + font size −/+ `lv_button`s with the `16px` label between (selected tab) + brightness −/+ `lv_button`s (10 % steps, `display.c` LEDC duty) with the percent `lv_label` between + voltage label + key icon button (§3.8) at the far right; space between via flex. |
-| Font size (per tab) | `lv_button` −/+ + `lv_label` (`16px`) | Steps the selected tab's terminal font through the embedded Spleen sizes 12/14/16/18/20 (`TERM_FONTS[]` in `ui.c`): re-measure the grid, `term_set_grid` (content preserved), `sshm_resize_tab` PTY resize. In-memory per tab — tabs are ephemeral, nothing persisted. `--` when no tab is selected. |
+| Font size (per tab) | `lv_button` −/+ + `lv_label` (`16px`) | Steps the selected tab's terminal font through the embedded Spleen sizes 12/14/16/18/20 (`TERM_FONTS[]` in `ui.c`): re-measure the grid, `term_set_grid` (content preserved), `sshm_resize_tab` PTY resize. Persisted per tab in the session log (§3.10). `--` when no tab is selected. |
 | Tab-move arrows (◀ ▶) | `lv_button` | MDI `arrow-left`/`arrow-right` glyphs (§2). Move active tab within current view's list; at list edge → move to other view's list. Disabled/no-op in single mode at edges. |
 | WiFi status | `lv_button` (`WiFi NN%` text) + `lv_label` (`ssid/ip`) | Percent label `WiFi NN%` (space after `WiFi`): linear from esp_wifi RSSI (−100 dBm → 0 %, −50 → 100 %, clamped), `WiFi --` when disconnected; transparent background; click opens the WiFi picker (§3.6). Label = WiFi name + `/` + LAN IPv4 (`net_current_ip`, not the tailnet IP). |
 | WiFi picker | `lv_obj` panel + flat rows | Rows: SSID `lv_label` (click = connect if known, else password dialog) + MDI `minus` icon button at the right for known networks (forget). |

@@ -14,6 +14,7 @@
 #include "net.h"
 #include "perf.h"
 #include "prov.h"
+#include "sess.h"
 #include "sshmgr.h"
 #include "ui.h"
 
@@ -28,6 +29,7 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
 
+    sess_init(); /* load the saved tab log before anything can open tabs */
     prov_init();
     ESP_ERROR_CHECK(net_init());
     ESP_ERROR_CHECK(display_init());

@@ -218,3 +218,70 @@ int sshkey_authorized_keys_line(char *buf, int len)
     ssh_key_free(pub);
     return n;
 }
+/* ---- sess.h + ml_hosts_changed: session restore ----
+ * RAM-backed tab log (no NVS in the sim) + a manually-triggered
+ * host-list-changed flag, so the headless harness can exercise the
+ * restore path: sess_add(...) then uistub_mark_hosts_changed(). */
+#include "sess.h"
+
+static sess_ent_t s_sess[SESS_MAX];
+static int s_sess_n;
+static bool s_hosts_changed;
+
+void uistub_mark_hosts_changed(void) { s_hosts_changed = true; }
+bool ml_hosts_changed(void)
+{
+    bool v = s_hosts_changed;
+    s_hosts_changed = false;
+    return v;
+}
+
+void sess_init(void) { s_sess_n = 0; }
+int sess_count(void) { return s_sess_n; }
+bool sess_get(int idx, sess_ent_t *out)
+{
+    if (idx < 0 || idx >= s_sess_n) {
+        return false;
+    }
+    *out = s_sess[idx];
+    return true;
+}
+void sess_add(const char *host, const char *sess, bool tmux, uint8_t font_px)
+{
+    for (int i = 0; i < s_sess_n; i++) {
+        if (strcmp(s_sess[i].host, host) == 0 &&
+            strcmp(s_sess[i].sess, sess) == 0) {
+            return;
+        }
+    }
+    if (s_sess_n >= SESS_MAX) {
+        return;
+    }
+    snprintf(s_sess[s_sess_n].host, sizeof(s_sess[s_sess_n].host), "%s", host);
+    snprintf(s_sess[s_sess_n].sess, sizeof(s_sess[s_sess_n].sess), "%s", sess);
+    s_sess[s_sess_n].tmux = tmux ? 1 : 0;
+    s_sess[s_sess_n].font_px = font_px;
+    s_sess_n++;
+}
+void sess_remove(const char *host, const char *sess)
+{
+    for (int i = 0; i < s_sess_n; i++) {
+        if (strcmp(s_sess[i].host, host) == 0 &&
+            strcmp(s_sess[i].sess, sess) == 0) {
+            memmove(&s_sess[i], &s_sess[i + 1],
+                    (s_sess_n - i - 1) * sizeof(sess_ent_t));
+            s_sess_n--;
+            return;
+        }
+    }
+}
+void sess_set_font(const char *host, const char *sess, uint8_t font_px)
+{
+    for (int i = 0; i < s_sess_n; i++) {
+        if (strcmp(s_sess[i].host, host) == 0 &&
+            strcmp(s_sess[i].sess, sess) == 0) {
+            s_sess[i].font_px = font_px;
+            return;
+        }
+    }
+}

@@ -33,6 +33,17 @@ static microlink_t *s_ml;
 static bool s_started;
 static bool s_inited;
 
+/* Host list changed since the UI last looked (set by ml_refresh_hosts on the
+ * microlink task, taken by the ui task) — the session-restore trigger. */
+static volatile bool s_hosts_dirty;
+
+bool ml_hosts_changed(void)
+{
+    bool v = s_hosts_dirty;
+    s_hosts_dirty = false;
+    return v;
+}
+
 /* Pending interactive-login URL (tailnet pairing), guarded by s_pair_lock:
  * written by microlink's state callback, read by the ui task. */
 static char s_pair_url[MICROLINK_AUTH_URL_MAX];
@@ -82,6 +93,7 @@ static void ml_refresh_hosts(microlink_t *ml)
         n++;
     }
     sshm_set_hosts(hosts, n);
+    s_hosts_dirty = true;
     ESP_LOGI(TAG, "hosts: %d online peer(s)", n);
 }
 

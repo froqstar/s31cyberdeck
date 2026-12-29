@@ -12,3 +12,7 @@ void uistub_set_prov(const char *name, const char *pw, bool paired); /* NVS pres
 
 /* The terminal-byte callback ui.c registered (scrollback resume test). */
 kbd_term_cb_t uistub_get_term_cb(void);
+
+/* Session restore: mark the host list "changed" so the next ui_task pass
+ * runs restore_sessions() (RAM sess stub, no NVS in the sim). */
+void uistub_mark_hosts_changed(void);

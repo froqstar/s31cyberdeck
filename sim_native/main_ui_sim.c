@@ -45,6 +45,12 @@
  * must wrap the terminal + the selected tab in one continuous line:
  *   --png single.ppm --tabs alpha,beta,gamma
  *
+ * Session restore (--restore, needs --hosts): seed the tab log (2 tmux tabs
+ * on an online host, 1 shell tab on another, 1 tab on an offline host), mark
+ * the host list changed; ui_task's restore path must reopen exactly the 3
+ * online-host tabs in pane 0 (offline entry stays logged, no tab).
+ *   --png r.ppm --hosts froqcentre,deck2 --prov deck,secret --paired --restore
+ *
  * Scrollback (add-tab-scrollback): one tab fed 4 viewport pages of LINE-nnnn,
  * then the ring/overlay contract is checked in-sim (PASS/FAIL on stderr, ring
  * dump on stdout for FIFO grep): capture at 2 pages, partial-region + alt-screen
@@ -67,6 +73,7 @@
 #include "lvgl.h"
 
 #include "prov.h"
+#include "sess.h"
 #include "sshmgr.h"
 #include "stub.h"
 #include "term.h"
@@ -197,6 +204,8 @@ int main(int argc, char **argv)
     bool closefallback = false;
     bool relock = false;
     bool scrollback = false;
+    bool restore = false;
+    bool restore_sent = false;
     bool dump0 = false;
     bool paired = false, wifi = false, joined = false, no_pair = false, sshkey = false;
     bool show_dd = false;
@@ -223,6 +232,7 @@ int main(int argc, char **argv)
         {"grid1",   required_argument, 0, 'H'},
         {"tabs",    required_argument, 0, 'T'},
         {"dump0",   no_argument,       0, 'X'},
+        {"restore", no_argument,       0, 'Z'},
         {"steps",   required_argument, 0, 'i'},
         {"steps-out", required_argument, 0, 'I'},
         {"fontstep", required_argument, 0, 'F'},
@@ -254,6 +264,7 @@ int main(int argc, char **argv)
         case 'G': grid0 = optarg; break;
         case 'H': grid1 = optarg; break;
         case 'T': tabs_arg = optarg; break;
+        case 'Z': restore = true; break;
         case 'X': dump0 = true; break;
         case 'i': steps_file = optarg; break;
         case 'I': steps_out = optarg; break;
@@ -326,7 +337,7 @@ int main(int argc, char **argv)
          * the normal UI: get past the lock screen (stored password) first,
          * like the steps path does. */
         if (((show_dd || ddsess_arg || sshkey || closefallback || tabs_arg ||
-              split_arg || scrollback) ||
+              split_arg || scrollback || restore) ||
              (prov_arg && !strchr(prov_arg, ','))) &&
             ui_lock_active()) {
             for (const char *p = prov_password(); *p; p++) {
@@ -614,6 +625,28 @@ int main(int argc, char **argv)
                 }
                 lvgl_display_unlock();
             }
+        }
+        if (restore && !restore_sent && el > 1.2) {
+            /* Session restore (sess.h): seed the tab log, trigger a host-list
+             * change; the ui task must reopen every online-host entry (flat,
+             * pane 0) and leave the offline-host entry logged without a tab. */
+            restore_sent = true;
+            sess_add("froqcentre", "work", true, 18);
+            sess_add("froqcentre", "build", true, 16);
+            sess_add("deck2", "shell", false, 12);
+            sess_add("offhost", "gone", true, 14); /* host not in list */
+            uistub_mark_hosts_changed();
+            for (int i = 0; i < 80; i++) { /* ui_task polls every 50 ms */
+                usleep(6000);
+                lv_timer_handler();
+            }
+            int n = 0;
+            while (n < 8 && ui_sim_tab_term(n)) {
+                n++;
+            }
+            bool ok = (n == 3);
+            fprintf(stderr, "%s restore: %d tab(s) reopened (want 3)\n",
+                    ok ? "PASS" : "FAIL", n);
         }
         if (scrollback && !sb_sent && el > 1.2) {
             /* Scrollback contract (openspec add-tab-scrollback): feed 4 pages,

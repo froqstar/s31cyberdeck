@@ -28,6 +28,7 @@
 #include "ml.h"
 #include "net.h"
 #include "prov.h"
+#include "sess.h"
 #include "sshkey.h"
 #include "sshmgr.h"
 #include "term.h"
@@ -81,7 +82,7 @@ typedef struct {
     int pane;
     term_t *term;
     bool tmux; /* false = plain ssh shell: closes without the kill prompt */
-    uint8_t font_px; /* terminal font size; in-memory only (tabs are ephemeral) */
+    uint8_t font_px; /* terminal font size; persisted per tab (sess.c) */
 } tab_t;
 
 static tab_t tabs[MAX_TABS];
@@ -393,7 +394,8 @@ static void open_wifi_dialog(void);
 static void rebuild_wifi_list(void);
 static void open_wifi_pwd(int i, const char *ssid);
 static void show_error(const char *msg);
-static void add_tab(int hi, const char *session, int p, bool tmux);
+static void add_tab(int hi, const char *session, int p, bool tmux,
+                    uint8_t font_px);
 static void activate_tab(int idx);
 static void close_tab(int idx);
 static int find_tab_by_tid(int host, int tid);
@@ -807,6 +809,10 @@ static void close_tab(int idx)
     }
     int p = tabs[idx].pane;
     sshm_close_tab(tabs[idx].host, tabs[idx].tid);
+    ssh_host_t hc;
+    if (sshm_host_copy(tabs[idx].host, &hc)) {
+        sess_remove(hc.name, tabs[idx].sess);
+    }
     if (tabs[idx].term) {
         term_destroy(tabs[idx].term);
         tabs[idx].term = NULL;
@@ -873,12 +879,13 @@ static int find_tab_by_tid(int host, int tid)
     return -1;
 }
 
-static void add_tab(int hi, const char *session, int p, bool tmux)
+static void add_tab(int hi, const char *session, int p, bool tmux,
+                    uint8_t font_px)
 {
+    ssh_host_t hc;
+    bool hc_ok = sshm_host_copy(hi, &hc);
     /* one tab per tmux session: if already open, activate it instead */
     if (tmux) {
-        ssh_host_t hc;
-        bool hc_ok = sshm_host_copy(hi, &hc);
         for (int i = 0; i < n_tabs; i++) {
             if (tabs[i].pane == p && tabs[i].host == hi && hc_ok &&
                 strcmp(tabs[i].sess, session) == 0) {
@@ -897,7 +904,7 @@ static void add_tab(int hi, const char *session, int p, bool tmux)
     tabs[n_tabs].tmux = tmux;
     snprintf(tabs[n_tabs].sess, sizeof(tabs[n_tabs].sess), "%s",
              tmux ? session : "shell");
-    tabs[n_tabs].font_px = default_font_px();
+    tabs[n_tabs].font_px = font_px ? font_px : default_font_px();
     int cols, rows;
     term_grid_font(p, tab_font(n_tabs), &cols, &rows);
     tabs[n_tabs].term = term_create(termbox[p], cols, rows, tab_font(n_tabs));
@@ -906,6 +913,50 @@ static void add_tab(int hi, const char *session, int p, bool tmux)
     if (!sshm_open_tab(hi, tabs[n_tabs - 1].tid, tmux ? session : NULL, cols,
                        rows, tmux)) {
         ESP_LOGW("ui", "open_tab queue failed (host %d)", hi);
+    }
+    if (hc_ok) {
+        sess_add(hc.name, tabs[n_tabs - 1].sess, tmux,
+                 tabs[n_tabs - 1].font_px);
+    }
+}
+
+/* Session restore (sess.h): after a host-list change, re-open every saved
+ * tab whose host is online — flat list in pane 0, no layout state. Entries
+ * whose host is offline stay logged and retry on the next host-list change;
+ * a saved tab the user already has open is skipped. */
+static void restore_sessions(void)
+{
+    for (int i = 0; i < sess_count(); i++) {
+        sess_ent_t e;
+        if (!sess_get(i, &e)) {
+            continue;
+        }
+        bool open = false;
+        for (int t = 0; t < n_tabs; t++) {
+            ssh_host_t hc;
+            if (tabs[t].tmux == e.tmux && strcmp(tabs[t].sess, e.sess) == 0 &&
+                sshm_host_copy(tabs[t].host, &hc) &&
+                strcmp(hc.name, e.host) == 0) {
+                open = true;
+                break;
+            }
+        }
+        if (open) {
+            continue;
+        }
+        int hi = -1;
+        for (int h = 0; h < sshm_host_count(); h++) {
+            ssh_host_t hc;
+            if (sshm_host_copy(h, &hc) && strcmp(hc.name, e.host) == 0) {
+                hi = h;
+                break;
+            }
+        }
+        if (hi < 0) {
+            continue; /* host offline: retry on the next host-list change */
+        }
+        ESP_LOGI("ui", "restore: %s/%s (%dpx)", e.host, e.sess, e.font_px);
+        add_tab(hi, e.tmux ? e.sess : NULL, 0, e.tmux, e.font_px);
     }
 }
 
@@ -1039,7 +1090,7 @@ void ui_sim_kill_confirm(const char *name)
  * sshm_open_tab the harness never services; close_tab drops the refcount). */
 void ui_sim_add_tab(int pane, const char *sess)
 {
-    add_tab(0, sess ? sess : "shell", pane, true);
+    add_tab(0, sess ? sess : "shell", pane, true, 0);
 }
 
 void ui_sim_close_tab(int idx)
@@ -1178,6 +1229,10 @@ static void font_step(int dir)
         return; /* clamped: nothing to do */
     }
     tabs[idx].font_px = TERM_FONTS[cur].px;
+    ssh_host_t hc;
+    if (sshm_host_copy(tabs[idx].host, &hc)) {
+        sess_set_font(hc.name, tabs[idx].sess, tabs[idx].font_px);
+    }
     int cols, rows;
     term_grid_font(tabs[idx].pane, TERM_FONTS[cur].font, &cols, &rows);
     term_set_grid(tabs[idx].term, cols, rows, TERM_FONTS[cur].font);
@@ -1284,7 +1339,7 @@ static void dd_row_sess_cb(lv_event_t *e)
         return;
     }
     close_dd();
-    add_tab(dd_hi, s_sessions[si], dd_pane, true);
+    add_tab(dd_hi, s_sessions[si], dd_pane, true, 0);
 }
 
 static void dd_del_sess_cb(lv_event_t *e)
@@ -1376,7 +1431,7 @@ void ui_show_host_dropdown(void)
 static void dd_row_ssh_cb(lv_event_t *e)
 {
     close_dd();
-    add_tab(dd_hi, NULL, dd_pane, false);
+    add_tab(dd_hi, NULL, dd_pane, false, 0);
 }
 
 static void open_tmux_dropdown(int hi, int p)
@@ -1466,7 +1521,7 @@ static void create_session_cb(lv_event_t *e)
     prompt_win = NULL;
     prompt_area = NULL;
     set_overlay(false);
-    add_tab(hi, name_buf, p, true);
+    add_tab(hi, name_buf, p, true, 0);
 }
 
 static void cancel_session_cb(lv_event_t *e)
@@ -3041,6 +3096,13 @@ static void ui_task(void *arg)
             }
             lvgl_display_unlock();
         }
+        if (ml_hosts_changed()) {
+            /* peers came or went: retry session restore (sess.h) */
+            if (lvgl_display_lock(100)) {
+                restore_sessions();
+                lvgl_display_unlock();
+            }
+        }
         int64_t now = esp_timer_get_time();
         if (now - last_cpu > 1000000LL) {
             last_cpu = now;
@@ -3095,9 +3157,9 @@ static void ui_task(void *arg)
                     show_term(1);
                     update_active_pane();
                 }
-                add_tab(0, NULL, 0, false); /* direct shell, pane 0 */
+                add_tab(0, NULL, 0, false, 0); /* direct shell, pane 0 */
                 s_perf_tids[0] = n_tabs ? tabs[n_tabs - 1].tid : -1;
-                add_tab(0, NULL, 1, false); /* direct shell, pane 1 */
+                add_tab(0, NULL, 1, false, 0); /* direct shell, pane 1 */
                 s_perf_tids[1] = n_tabs ? tabs[n_tabs - 1].tid : -1;
                 s_perf_sent[0] = s_perf_sent[1] = false;
                 s_perf_host = 0;
