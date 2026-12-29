@@ -2667,8 +2667,8 @@ static void refresh_clock(void)
     }
     struct tm tm;
     localtime_r(&t, &tm);
-    char cb[16];
-    strftime(cb, sizeof(cb), "%H:%M", &tm);
+    char cb[24];
+    strftime(cb, sizeof(cb), "%H:%M:%S UTC", &tm);
     lv_label_set_text(clock_lbl, cb);
 }
 
