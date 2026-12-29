@@ -653,11 +653,19 @@ int main(int argc, char **argv)
                 }
                 term_feed(t, (const uint8_t *)"\x1b[?1049l", 8);
                 SBCHK(term_hist_depth(t) == d0, "alt screen excluded");
-                /* overlay: open, page to oldest, shot */
+                /* overlay: open at the NEWEST history page (not oldest —
+                 * regression: the opening press used to also page up), one
+                 * PgDn closes, page up reaches oldest, shot */
                 ui_sim_scroll(-1, 1);
                 SBCHK(term_hist_active(t), "PgUp opens overlay");
+                SBCHK(term_hist_offset(t) == rows, "open lands on newest page");
+                ui_sim_scroll(+1, 1);
+                SBCHK(!term_hist_active(t), "one PgDn from newest closes");
                 ui_sim_scroll(-1, 1);
-                SBCHK(term_hist_active(t), "PgUp pages toward oldest");
+                SBCHK(term_hist_offset(t) == rows, "reopen lands on newest page");
+                ui_sim_scroll(-1, 1);
+                SBCHK(term_hist_active(t) && term_hist_offset(t) == rows * 2,
+                      "PgUp pages toward oldest");
                 if (png) {
                     lv_refr_now(g_disp);
                     dump_ppm(png);

@@ -3148,11 +3148,20 @@ static void kbd_scroll_cb(int dir, int page)
             term_scroll(t, depth);
         } else {
             int lines = page == 1 ? term_rows(t) : 1;
-            if (dir < 0 && !term_hist_active(t) && !term_hist_open(t)) {
-                lvgl_display_unlock(); /* empty ring: no-op, key not sent */
-                return;
+            bool opened = false;
+            if (dir < 0 && !term_hist_active(t)) {
+                opened = term_hist_open(t);
+                if (!opened) {
+                    lvgl_display_unlock(); /* empty ring: no-op, key not sent */
+                    return;
+                }
+                /* opened: stay at the most recent history page — the opening
+                 * press must NOT also page up (off-by-one: it used to open at
+                 * the oldest page, needing one extra PgDn to reach live) */
             }
-            term_scroll(t, dir * lines);
+            if (!opened) {
+                term_scroll(t, dir * lines);
+            }
         }
         xSemaphoreTake(s_route_mutex, portMAX_DELAY);
         s_route.hist = term_hist_active(t);

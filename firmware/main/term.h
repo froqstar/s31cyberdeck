@@ -47,6 +47,9 @@ int term_hist_depth(const term_t *t);
 /* True while the overlay is open (view frozen in history). */
 bool term_hist_active(const term_t *t);
 
+/* Current view offset in lines from the live bottom (0 = live). */
+int term_hist_offset(const term_t *t);
+
 /* PageUp from live: open the overlay at the most recent history page.
  * False (no-op) when the ring is empty. */
 bool term_hist_open(term_t *t);

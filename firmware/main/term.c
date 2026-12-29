@@ -1556,6 +1556,11 @@ bool term_hist_active(const term_t *t)
     return t && t->hist_off > 0 && t->hist_count > 0;
 }
 
+int term_hist_offset(const term_t *t)
+{
+    return t ? t->hist_off : 0;
+}
+
 /* PageUp from the live view: open the overlay at the most recent history
  * page (bottom of history at the viewport bottom). False = nothing stored. */
 bool term_hist_open(term_t *t)
